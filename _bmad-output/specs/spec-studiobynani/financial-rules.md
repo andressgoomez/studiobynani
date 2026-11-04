@@ -16,6 +16,7 @@
 - Los servicios de NANI, LULA y LOLA que no sean de maquillaje tienen 10% de descuento en efectivo, salvo el perfilado de cejas ($20.000 en efectivo), el Combo Ideal ($42.000 en efectivo) y el Combo Perfecto ($48.000 en efectivo).
 - Los servicios de LEDIS no tienen descuento en efectivo.
 - Los servicios de maquillaje no tienen descuento, incluyendo maquillaje social, maquillaje + perfilado y clase de automaquillaje.
+- La seña cobra el importe que la empleada escribe en el momento. Ese importe es igual en efectivo y en transferencia, sin descuento. La base y el precio final son ese valor. No queda como saldo de otro turno.
 - Canceladas y ausentes no generan cargo, comisión ni entrega a NANI.
 
 ## Catálogo y precios informados
@@ -48,8 +49,13 @@ Los precios son configurables y cada atención conserva el precio aplicado. Los 
 - Sesión recuperación capilar (Dermapen capilar) — $65.000 — 1 hora 30 minutos.
 - Experiencia Skincare: educación cutánea y skincare — $45.000 — 1 hora.
 
+### Seña
+
+- Seña — el precio de catálogo es $0. El cobro es el importe escrito en la atención, en pesos, guardado en centavos y mayor a cero. Va sola: no se mezcla con otro servicio.
+
 ## Fórmulas de liquidación
 
+- `precioFinal = importeEscrito` para la seña, en efectivo y en transferencia. El descuento es 0 y la base es ese mismo importe. La comisión sale de ese precio final.
 - `precioFinal = precioTransferencia` cuando el medio de pago es transferencia.
 - `precioFinal = min(precioTransferencia, 20000)` para Perfilado de cejas en efectivo. Con el precio actual se descuentan $2.000 y se cobra $20.000. Si el catálogo baja de $20.000, no hay descuento.
 - `precioFinal = min(precioTransferencia, 42000)` para Combo Ideal en efectivo. Con el precio actual se descuentan $4.000 y se cobra $42.000. Si el catálogo baja de $42.000, no hay descuento.

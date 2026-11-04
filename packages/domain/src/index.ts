@@ -245,6 +245,15 @@ export const INITIAL_SERVICES: readonly Service[] = [
     durationMinutes: 60,
     active: true,
     enabledFor: []
+  },
+  {
+    id: 'sena',
+    name: 'Seña',
+    category: 'Seña',
+    baseAmountCents: 0,
+    durationMinutes: 0,
+    active: true,
+    enabledFor: []
   }
 ];
 
@@ -261,21 +270,24 @@ export function calculateAttendanceAmounts(
   employeeId: UserId,
   service: Pick<Service, 'id' | 'name' | 'baseAmountCents'>,
   paymentMethod: PaymentMethod,
-  status: AttendanceStatus
+  status: AttendanceStatus,
+  writtenAmountCents?: number
 ) {
   if (status !== 'performed') {
     return { baseAmountCents: 0, discountCents: 0, finalAmountCents: 0, commissionCents: 0, amountToNaniCents: 0 };
   }
+  const isSena = service.id === 'sena';
+  const baseAmountCents = isSena ? Math.max(0, Math.round(writtenAmountCents ?? 0)) : service.baseAmountCents;
   const isMakeup = service.id.startsWith('maquillaje-') || service.id === 'clase-automaquillaje' || service.id === 'prueba-maquillaje';
-  const hasCashDiscount = paymentMethod === 'cash' && employeeId !== 'ledis' && !isMakeup;
+  const hasCashDiscount = !isSena && paymentMethod === 'cash' && employeeId !== 'ledis' && !isMakeup;
   const cashFinalCents = symbolicCashFinalCents[service.id];
   const discountCents = !hasCashDiscount ? 0
-    : cashFinalCents !== undefined ? Math.max(0, service.baseAmountCents - cashFinalCents)
-    : Math.round(service.baseAmountCents * 0.1);
-  const finalAmountCents = service.baseAmountCents - discountCents;
+    : cashFinalCents !== undefined ? Math.max(0, baseAmountCents - cashFinalCents)
+    : Math.round(baseAmountCents * 0.1);
+  const finalAmountCents = baseAmountCents - discountCents;
   const commissionCents = Math.round(finalAmountCents * commissionRates[employeeId] / 100);
   return {
-    baseAmountCents: service.baseAmountCents,
+    baseAmountCents,
     discountCents,
     finalAmountCents,
     commissionCents,
@@ -287,10 +299,11 @@ export function calculateAttendanceBundleAmounts(
   employeeId: UserId,
   services: readonly Pick<Service, 'id' | 'name' | 'baseAmountCents'>[],
   paymentMethod: PaymentMethod,
-  status: AttendanceStatus
+  status: AttendanceStatus,
+  writtenAmountCents?: number
 ) {
   return services.reduce((total, service) => {
-    const amounts = calculateAttendanceAmounts(employeeId, service, paymentMethod, status);
+    const amounts = calculateAttendanceAmounts(employeeId, service, paymentMethod, status, service.id === 'sena' ? writtenAmountCents : undefined);
     return {
       baseAmountCents: total.baseAmountCents + amounts.baseAmountCents,
       discountCents: total.discountCents + amounts.discountCents,

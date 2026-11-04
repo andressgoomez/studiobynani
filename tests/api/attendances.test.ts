@@ -1,11 +1,39 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { PrismaClient } from '@prisma/client';
 import { calculateAttendanceAmounts } from '@studiobynani/domain';
 import { buildApp } from '../../apps/api/src/app.js';
 
 describe('atenciones', () => {
   const apps: Awaited<ReturnType<typeof buildApp>>[] = [];
+  const ensuredLinks: { userId: string; serviceId: string }[] = [];
   afterEach(async () => { await Promise.all(apps.map((app) => app.close())); apps.length = 0; });
+
+  beforeAll(async () => {
+    for (const [userId, serviceId] of [['lula', 'perfilado-cejas'], ['lula', 'combo-ideal'], ['lula', 'combo-perfecto-x3'], ['nani', 'maquillaje-social']] as const) {
+      const prisma = new PrismaClient();
+      try {
+        const user = await prisma.user.findUniqueOrThrow({ where: { id: userId }, include: { services: { select: { id: true } } } });
+        if (user.services.some((service) => service.id === serviceId)) continue;
+        await prisma.user.update({ where: { id: userId }, data: { services: { connect: { id: serviceId } } } });
+        ensuredLinks.push({ userId, serviceId });
+      } finally {
+        await prisma.$disconnect();
+      }
+    }
+  });
+
+  afterAll(async () => {
+    const prisma = new PrismaClient();
+    try {
+      for (const link of ensuredLinks) {
+        const user = await prisma.user.findUnique({ where: { id: link.userId }, include: { services: { where: { id: link.serviceId }, select: { id: true } } } });
+        if (!user?.services.length) continue;
+        await prisma.user.update({ where: { id: link.userId }, data: { services: { disconnect: { id: link.serviceId } } } });
+      }
+    } finally {
+      await prisma.$disconnect();
+    }
+  });
 
   async function authenticated(userId = 'lula') {
     const app = buildApp(); apps.push(app); await app.ready();
@@ -18,7 +46,8 @@ describe('atenciones', () => {
     const { app, cookie } = await authenticated('ledis');
     const response = await app.inject({ method: 'GET', url: '/api/v1/attendances/services', headers: { cookie } });
     expect(response.statusCode).toBe(200);
-    expect(response.json().services.every((service: { id: string }) => service.id.startsWith('limpieza-') || service.id.startsWith('peeling-') || service.id.startsWith('dermapen-') || service.id === 'hydra-lips' || service.id === 'recuperacion-capilar' || service.id === 'experiencia-skincare')).toBe(true);
+    expect(response.json().services.every((service: { id: string }) => service.id === 'sena' || service.id.startsWith('limpieza-') || service.id.startsWith('peeling-') || service.id.startsWith('dermapen-') || service.id === 'hydra-lips' || service.id === 'recuperacion-capilar' || service.id === 'experiencia-skincare')).toBe(true);
+    expect(response.json().services).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'sena', name: 'Seña' })]));
   });
 
   it('cotiza transferencia y efectivo con las reglas financieras del servidor', async () => {
@@ -696,6 +725,246 @@ describe('atenciones', () => {
     } finally {
       for (const id of createdIds) await deleteService(id);
       expect((await saveOrder(nani, originalActive)).statusCode).toBe(200);
+    }
+  });
+
+  it('cobra la seña con el importe escrito y deja igual el resto', async () => {
+    const amount = 1_500_000;
+    const lula = await authenticated('lula');
+    const ledis = await authenticated('ledis');
+    const createdIds: string[] = [];
+    const prisma = new PrismaClient();
+    try {
+      const services = await lula.app.inject({ method: 'GET', url: '/api/v1/attendances/services', headers: { cookie: lula.cookie } });
+      expect(services.json().services).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'sena', name: 'Seña' })]));
+
+      const quoteCash = await lula.app.inject({
+        method: 'POST', url: '/api/v1/attendances/quote', headers: { cookie: lula.cookie },
+        payload: { serviceId: 'sena', paymentMethod: 'cash', amountCents: amount }
+      });
+      expect(quoteCash.statusCode).toBe(200);
+      expect(quoteCash.json().quote).toMatchObject({
+        baseAmountCents: amount, discountCents: 0, finalAmountCents: amount, commissionCents: 1_050_000, amountToNaniCents: 450_000
+      });
+      const quoteTransfer = await lula.app.inject({
+        method: 'POST', url: '/api/v1/attendances/quote', headers: { cookie: lula.cookie },
+        payload: { serviceIds: ['sena'], paymentMethod: 'transfer', amountCents: amount }
+      });
+      expect(quoteTransfer.json().quote).toMatchObject({
+        baseAmountCents: amount, discountCents: 0, finalAmountCents: amount, commissionCents: 1_050_000, amountToNaniCents: 450_000
+      });
+      const ignoredQuote = await lula.app.inject({
+        method: 'POST', url: '/api/v1/attendances/quote', headers: { cookie: lula.cookie },
+        payload: { serviceId: 'perfilado-cejas', paymentMethod: 'cash', amountCents: 999 }
+      });
+      expect(ignoredQuote.json().quote).toMatchObject({ discountCents: 200000, finalAmountCents: 2000000 });
+
+      const historical = await lula.app.inject({
+        method: 'POST', url: '/api/v1/attendances', headers: { cookie: lula.cookie },
+        payload: { clientName: 'Histórica seña', serviceId: 'perfilado-cejas', paymentMethod: 'cash', amountCents: 999 }
+      });
+      expect(historical.statusCode).toBe(201);
+      createdIds.push(historical.json().attendance.id);
+      expect(historical.json().attendance).toMatchObject({
+        baseAmountCents: 2200000, discountCents: 200000, finalAmountCents: 2000000, commissionCents: 1400000, amountToNaniCents: 600000
+      });
+
+      const cash = await lula.app.inject({
+        method: 'POST', url: '/api/v1/attendances', headers: { cookie: lula.cookie },
+        payload: { clientName: 'Clienta seña efectivo', serviceId: 'sena', paymentMethod: 'cash', amountCents: amount, status: 'cancelled' }
+      });
+      expect(cash.statusCode).toBe(201);
+      createdIds.push(cash.json().attendance.id);
+      expect(cash.json().attendance).toMatchObject({
+        status: 'performed', paymentMethod: 'cash', serviceId: 'sena',
+        baseAmountCents: amount, discountCents: 0, finalAmountCents: amount, commissionCents: 1_050_000, amountToNaniCents: 450_000
+      });
+      const transfer = await lula.app.inject({
+        method: 'POST', url: '/api/v1/attendances', headers: { cookie: lula.cookie },
+        payload: { clientName: 'Clienta seña transferencia', serviceIds: ['sena'], paymentMethod: 'transfer', amountCents: amount }
+      });
+      expect(transfer.statusCode).toBe(201);
+      createdIds.push(transfer.json().attendance.id);
+      expect(transfer.json().attendance).toMatchObject({
+        status: 'performed', paymentMethod: 'transfer',
+        baseAmountCents: amount, discountCents: 0, finalAmountCents: amount, commissionCents: 1_050_000, amountToNaniCents: 450_000
+      });
+      const ledisCash = await ledis.app.inject({
+        method: 'POST', url: '/api/v1/attendances', headers: { cookie: ledis.cookie },
+        payload: { clientName: 'Clienta seña ledis', serviceId: 'sena', paymentMethod: 'cash', amountCents: amount }
+      });
+      expect(ledisCash.statusCode).toBe(201);
+      createdIds.push(ledisCash.json().attendance.id);
+      expect(ledisCash.json().attendance).toMatchObject({
+        discountCents: 0, finalAmountCents: amount, commissionCents: 1_050_000, amountToNaniCents: 450_000
+      });
+
+      const kept = await lula.app.inject({
+        method: 'PATCH', url: `/api/v1/attendances/${cash.json().attendance.id}`, headers: { cookie: lula.cookie },
+        payload: { clientName: 'Clienta seña editada', serviceId: 'sena', paymentMethod: 'transfer' }
+      });
+      expect(kept.statusCode).toBe(200);
+      expect(kept.json().attendance).toMatchObject({
+        clientName: 'Clienta seña editada', paymentMethod: 'transfer', status: 'performed',
+        baseAmountCents: amount, discountCents: 0, finalAmountCents: amount, commissionCents: 1_050_000, amountToNaniCents: 450_000
+      });
+      const changed = await lula.app.inject({
+        method: 'PATCH', url: `/api/v1/attendances/${transfer.json().attendance.id}`, headers: { cookie: lula.cookie },
+        payload: { clientName: 'Clienta seña nueva', serviceId: 'sena', paymentMethod: 'cash', amountCents: 2_000_000 }
+      });
+      expect(changed.statusCode).toBe(200);
+      expect(changed.json().attendance).toMatchObject({
+        baseAmountCents: 2_000_000, discountCents: 0, finalAmountCents: 2_000_000, commissionCents: 1_400_000, amountToNaniCents: 600_000
+      });
+      const zeroEdit = await lula.app.inject({
+        method: 'PATCH', url: `/api/v1/attendances/${cash.json().attendance.id}`, headers: { cookie: lula.cookie },
+        payload: { clientName: 'No debe cambiar', serviceId: 'sena', paymentMethod: 'cash', amountCents: 0 }
+      });
+      expect(zeroEdit.statusCode).toBe(400);
+      expect(zeroEdit.json().error.fields.amountCents).toMatch(/mayor a cero/i);
+      const keptAfter = await lula.app.inject({ method: 'GET', url: `/api/v1/attendances/${cash.json().attendance.id}`, headers: { cookie: lula.cookie } });
+      expect(keptAfter.json().attendance).toMatchObject({ clientName: 'Clienta seña editada', finalAmountCents: amount });
+
+      const still = await lula.app.inject({ method: 'GET', url: `/api/v1/attendances/${historical.json().attendance.id}`, headers: { cookie: lula.cookie } });
+      expect(still.json().attendance).toMatchObject({
+        clientName: 'Histórica seña', baseAmountCents: 2200000, discountCents: 200000, finalAmountCents: 2000000
+      });
+
+      for (const amountCents of [undefined, 0, -100]) {
+        const rejected = await lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: lula.cookie },
+          payload: { clientName: 'Seña inválida', serviceId: 'sena', paymentMethod: 'cash', ...(amountCents === undefined ? {} : { amountCents }) }
+        });
+        expect(rejected.statusCode).toBe(400);
+        expect(rejected.json().error.fields.amountCents).toMatch(/mayor a cero/i);
+      }
+      const emptyQuote = await lula.app.inject({
+        method: 'POST', url: '/api/v1/attendances/quote', headers: { cookie: lula.cookie },
+        payload: { serviceId: 'sena', paymentMethod: 'transfer', amountCents: 0 }
+      });
+      expect(emptyQuote.statusCode).toBe(400);
+      expect(emptyQuote.json().error.fields.amountCents).toMatch(/mayor a cero/i);
+      const mixed = await lula.app.inject({
+        method: 'POST', url: '/api/v1/attendances', headers: { cookie: lula.cookie },
+        payload: { clientName: 'Seña mezclada', serviceIds: ['sena', 'perfilado-cejas'], paymentMethod: 'cash', amountCents: amount }
+      });
+      expect(mixed.statusCode).toBe(400);
+      expect(mixed.json().error.fields.serviceIds).toMatch(/seña/i);
+      const mixedQuote = await lula.app.inject({
+        method: 'POST', url: '/api/v1/attendances/quote', headers: { cookie: lula.cookie },
+        payload: { serviceIds: ['perfilado-cejas', 'sena'], paymentMethod: 'transfer', amountCents: amount }
+      });
+      expect(mixedQuote.statusCode).toBe(400);
+      expect(mixedQuote.json().error.fields.serviceIds).toMatch(/seña/i);
+      const recent = await lula.app.inject({ method: 'GET', url: '/api/v1/attendances/recent', headers: { cookie: lula.cookie } });
+      expect(recent.json().attendances.some((attendance: { clientName: string }) => attendance.clientName === 'Seña inválida' || attendance.clientName === 'Seña mezclada')).toBe(false);
+
+      const mixedTarget = await lula.app.inject({
+        method: 'POST', url: '/api/v1/attendances', headers: { cookie: lula.cookie },
+        payload: { clientName: 'Seña intacta', serviceId: 'sena', paymentMethod: 'cash', amountCents: amount }
+      });
+      expect(mixedTarget.statusCode).toBe(201);
+      createdIds.push(mixedTarget.json().attendance.id);
+      const mixedPatch = await lula.app.inject({
+        method: 'PATCH', url: `/api/v1/attendances/${mixedTarget.json().attendance.id}`, headers: { cookie: lula.cookie },
+        payload: { clientName: 'No debe mezclar', serviceIds: ['sena', 'perfilado-cejas'], paymentMethod: 'cash', amountCents: amount }
+      });
+      expect(mixedPatch.statusCode).toBe(400);
+      expect(mixedPatch.json().error.fields.serviceIds).toMatch(/seña/i);
+      const mixedAfter = await lula.app.inject({ method: 'GET', url: `/api/v1/attendances/${mixedTarget.json().attendance.id}`, headers: { cookie: lula.cookie } });
+      expect(mixedAfter.json().attendance).toMatchObject({ clientName: 'Seña intacta', serviceId: 'sena', finalAmountCents: amount, status: 'performed' });
+
+      const other = await lula.app.inject({
+        method: 'POST', url: '/api/v1/attendances', headers: { cookie: lula.cookie },
+        payload: { clientName: 'Perfilado intacto', serviceId: 'perfilado-cejas', paymentMethod: 'cash' }
+      });
+      expect(other.statusCode).toBe(201);
+      createdIds.push(other.json().attendance.id);
+      const toSena = await lula.app.inject({
+        method: 'PATCH', url: `/api/v1/attendances/${other.json().attendance.id}`, headers: { cookie: lula.cookie },
+        payload: { clientName: 'No debe pasar a seña', serviceId: 'sena', paymentMethod: 'cash' }
+      });
+      expect(toSena.statusCode).toBe(400);
+      expect(toSena.json().error.fields.amountCents).toMatch(/mayor a cero/i);
+      const otherAfter = await lula.app.inject({ method: 'GET', url: `/api/v1/attendances/${other.json().attendance.id}`, headers: { cookie: lula.cookie } });
+      expect(otherAfter.json().attendance).toMatchObject({ clientName: 'Perfilado intacto', serviceId: 'perfilado-cejas', finalAmountCents: 2_000_000 });
+
+      const fromSena = await lula.app.inject({
+        method: 'POST', url: '/api/v1/attendances', headers: { cookie: lula.cookie },
+        payload: { clientName: 'Seña a perfilado', serviceId: 'sena', paymentMethod: 'cash', amountCents: amount }
+      });
+      expect(fromSena.statusCode).toBe(201);
+      createdIds.push(fromSena.json().attendance.id);
+      const switched = await lula.app.inject({
+        method: 'PATCH', url: `/api/v1/attendances/${fromSena.json().attendance.id}`, headers: { cookie: lula.cookie },
+        payload: { clientName: 'Seña a perfilado', serviceId: 'perfilado-cejas', paymentMethod: 'cash' }
+      });
+      expect(switched.statusCode).toBe(200);
+      expect(switched.json().attendance).toMatchObject({
+        serviceId: 'perfilado-cejas', baseAmountCents: 2_200_000, discountCents: 200_000, finalAmountCents: 2_000_000, commissionCents: 1_400_000, amountToNaniCents: 600_000
+      });
+
+      for (const status of ['cancelled', 'absent'] as const) {
+        const quote = await lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances/quote', headers: { cookie: lula.cookie },
+          payload: { serviceId: 'sena', paymentMethod: 'transfer', amountCents: amount, status }
+        });
+        expect(quote.statusCode).toBe(200);
+        expect(quote.json().quote).toMatchObject({
+          baseAmountCents: amount, discountCents: 0, finalAmountCents: amount, commissionCents: 1_050_000, amountToNaniCents: 450_000
+        });
+        const saved = await lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: lula.cookie },
+          payload: { clientName: `Seña ${status}`, serviceId: 'sena', paymentMethod: 'cash', amountCents: amount }
+        });
+        expect(saved.statusCode).toBe(201);
+        createdIds.push(saved.json().attendance.id);
+        const patched = await lula.app.inject({
+          method: 'PATCH', url: `/api/v1/attendances/${saved.json().attendance.id}`, headers: { cookie: lula.cookie },
+          payload: { clientName: `Seña ${status}`, serviceId: 'sena', paymentMethod: 'cash', status }
+        });
+        expect(patched.statusCode).toBe(200);
+        expect(patched.json().attendance).toMatchObject({
+          status: 'performed', baseAmountCents: amount, discountCents: 0, finalAmountCents: amount, commissionCents: 1_050_000, amountToNaniCents: 450_000
+        });
+      }
+
+      expect(calculateAttendanceAmounts('lola', { id: 'sena', name: 'Seña', baseAmountCents: 0 }, 'cash', 'performed', amount)).toMatchObject({
+        baseAmountCents: amount, discountCents: 0, finalAmountCents: amount, commissionCents: 900_000, amountToNaniCents: 600_000
+      });
+      expect(calculateAttendanceAmounts('nani', { id: 'sena', name: 'Seña', baseAmountCents: 0 }, 'transfer', 'performed', amount)).toMatchObject({
+        discountCents: 0, finalAmountCents: amount, commissionCents: amount, amountToNaniCents: 0
+      });
+      expect(calculateAttendanceAmounts('lula', { id: 'perfilado-cejas', name: 'Perfilado', baseAmountCents: 2200000 }, 'cash', 'performed', 999)).toMatchObject({
+        baseAmountCents: 2200000, discountCents: 200000, finalAmountCents: 2000000
+      });
+    } finally {
+      if (createdIds.length) await prisma.attendance.deleteMany({ where: { id: { in: createdIds } } });
+      await prisma.$disconnect();
+    }
+  });
+
+  it('muestra la seña a una empleada nueva', async () => {
+    const nani = await authenticated('nani');
+    const created = await nani.app.inject({
+      method: 'POST', url: '/api/v1/admin/employees', headers: { cookie: nani.cookie },
+      payload: { displayName: 'Empleada seña', pin: '4321' }
+    });
+    expect(created.statusCode).toBe(201);
+    const employeeId = created.json().employee.id as string;
+    const prisma = new PrismaClient();
+    try {
+      const login = await nani.app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { userId: employeeId, pin: '4321' } });
+      expect(login.statusCode).toBe(200);
+      const header = Array.isArray(login.headers['set-cookie']) ? login.headers['set-cookie'][0] : login.headers['set-cookie'];
+      const services = await nani.app.inject({
+        method: 'GET', url: '/api/v1/attendances/services', headers: { cookie: header?.split(';')[0] }
+      });
+      expect(services.statusCode).toBe(200);
+      expect(services.json().services).toEqual([expect.objectContaining({ id: 'sena', name: 'Seña' })]);
+    } finally {
+      await prisma.user.delete({ where: { id: employeeId } });
+      await prisma.$disconnect();
     }
   });
 });

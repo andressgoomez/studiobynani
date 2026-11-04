@@ -93,6 +93,7 @@ export interface CreateAttendanceRequest {
   serviceIds?: string[];
   paymentMethod: PaymentMethod;
   status?: AttendanceStatus;
+  amountCents?: number;
 }
 
 export interface UpdateAttendanceRequest {
@@ -101,6 +102,15 @@ export interface UpdateAttendanceRequest {
   serviceIds?: string[];
   paymentMethod: PaymentMethod;
   status: AttendanceStatus;
+  amountCents?: number;
+}
+
+export interface QuoteAttendanceRequest {
+  serviceId?: string;
+  serviceIds?: string[];
+  paymentMethod: PaymentMethod;
+  status?: AttendanceStatus;
+  amountCents?: number;
 }
 
 export interface Attendance {

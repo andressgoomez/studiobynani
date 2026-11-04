@@ -71,9 +71,9 @@ describe('inicio de la base real', () => {
       else process.env.DATABASE_URL = previous;
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 60000);
 
-  it('deja 23 servicios sin movimiento y el arranque no pisa lo que NANI cambió', async () => {
+  it('deja 24 servicios sin movimiento y el arranque no pisa lo que NANI cambió', async () => {
     process.env.DATABASE_URL = databaseUrl;
     execSync('npx prisma db push --skip-generate --accept-data-loss', { cwd: projectRoot, env: process.env, stdio: 'pipe' });
     const { PrismaClient } = await import('@prisma/client');
@@ -137,7 +137,7 @@ describe('inicio de la base real', () => {
 
     const services = await prisma.service.findMany({ include: { employees: true } });
     expect(await prisma.user.count()).toBe(4);
-    expect(services).toHaveLength(23);
+    expect(services).toHaveLength(24);
     expect(services.every((service) => service.employees.length === 0)).toBe(true);
     const canonical = [...INITIAL_SERVICES].sort((left, right) => Number(right.active) - Number(left.active)
       || (left.category < right.category ? -1 : left.category > right.category ? 1 : left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
@@ -197,12 +197,30 @@ describe('inicio de la base real', () => {
     expect(laminado.employees).toHaveLength(0);
     expect(laminado.baseAmountCents).toBe(INITIAL_SERVICES.find((service) => service.id === 'laminado-cejas')?.baseAmountCents);
     expect(untouched.employees).toHaveLength(0);
+    const sena = await check.service.findUniqueOrThrow({ where: { id: 'sena' }, include: { employees: true } });
+    expect(sena.employees.map((employee) => employee.id).sort()).toEqual(['ledis', 'lola', 'lula', 'nani']);
+    expect(sena.baseAmountCents).toBe(0);
+    expect(sena.name).toBe('Seña');
     const ordered = await check.service.findMany({ orderBy: { sortOrder: 'asc' } });
     const activeOrdered = ordered.filter((service) => service.active);
     expect(activeOrdered.at(-1)?.id).toBe('laminado-cejas');
     expect(ordered.slice(ordered.findIndex((service) => service.id === 'laminado-cejas') + 1).every((service) => !service.active)).toBe(true);
     } finally {
       await check.$disconnect();
+    }
+
+    const link = new PrismaClient();
+    await link.service.update({ where: { id: 'sena' }, data: { employees: { set: [{ id: 'lula' }] } } });
+    await link.$disconnect();
+    const second = buildApp();
+    await second.ready();
+    await second.close();
+    const after = new PrismaClient();
+    try {
+      const senaOnly = await after.service.findUniqueOrThrow({ where: { id: 'sena' }, include: { employees: true } });
+      expect(senaOnly.employees.map((employee) => employee.id)).toEqual(['lula']);
+    } finally {
+      await after.$disconnect();
     }
   }, 60000);
 });

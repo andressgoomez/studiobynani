@@ -2,6 +2,7 @@ import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Attendance, ManagedEmployee, PublicUser, Service } from '@studiobynani/contracts';
 import './styles.css';
+import { pesosToCents } from './pesos';
 
 const API = '/api/v1';
 type Quote = Pick<Attendance, 'serviceId' | 'serviceName' | 'baseAmountCents' | 'discountCents' | 'finalAmountCents' | 'commissionCents' | 'amountToNaniCents'>;
@@ -13,7 +14,7 @@ type DailySummary = {
   attendances: Array<{ id: string; employeeId: string; employeeName: string; clientName: string; serviceName: string; status: Attendance['status']; paymentMethod: Attendance['paymentMethod']; finalAmountCents: number; amountToNaniCents: number; createdAt: string }>;
   productSales: Array<{ id: string; sellerName: string; clientName: string; totalCents: number; amountToNaniCents: number; commonBoxCents: number; createdAt: string; items: string[] }>;
 };
-type AttendanceDraft = { clientName: string; serviceIds: string[]; paymentMethod: Attendance['paymentMethod']; status: Attendance['status'] };
+type AttendanceDraft = { clientName: string; serviceIds: string[]; paymentMethod: Attendance['paymentMethod']; status: Attendance['status']; amount: string };
 type DailyClosure = { businessDate: string; confirmedAt: string; reopenedAt: string | null };
 type Expense = { id: string; expenseDate: string; category: string; description: string; amountCents: number; createdAt: string; updatedAt: string };
 type Product = { id: string; name: string; category: string; supplierType: 'once' | 'local'; supplierName: string; currentCostCents: number; salePriceCents: number; lowStockThreshold: number; active: boolean; stock: number };
@@ -31,6 +32,27 @@ type AuditLog = { id: string; actorName: string; action: string; entityType: str
 
 function formatAmount(cents: number) {
   return `$${(cents / 100).toLocaleString('es-AR')}`;
+}
+
+function isSenaSelection(serviceIds: string[]) {
+  return serviceIds.length === 1 && serviceIds[0] === 'sena';
+}
+
+function toggleServiceIds(current: string[], serviceId: string, checked: boolean) {
+  if (!checked) return current.filter((id) => id !== serviceId);
+  if (serviceId === 'sena') return ['sena'];
+  return [...new Set([...current.filter((id) => id !== 'sena'), serviceId])];
+}
+
+function attendancePayload(values: AttendanceDraft) {
+  const sena = isSenaSelection(values.serviceIds);
+  return {
+    clientName: values.clientName,
+    serviceIds: values.serviceIds,
+    paymentMethod: values.paymentMethod,
+    status: sena ? 'performed' as const : values.status,
+    ...(sena ? { amountCents: pesosToCents(values.amount) ?? 0 } : {})
+  };
 }
 
 function businessDate(isoDate: string) {
@@ -229,6 +251,7 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
   const serviceId = selectedServiceIds[0] ?? '';
   const [paymentMethod, setPaymentMethod] = useState<'cash' | 'transfer'>('transfer');
   const [status, setStatus] = useState<Attendance['status']>('performed');
+  const [senaAmount, setSenaAmount] = useState('');
   const [quote, setQuote] = useState<Quote | null>(null);
   const [quoteLoading, setQuoteLoading] = useState(false);
   const [quoteError, setQuoteError] = useState('');
@@ -239,7 +262,7 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
   const [saving, setSaving] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [attendanceToEdit, setAttendanceToEdit] = useState<Attendance | null>(null);
-  const [attendanceEditDraft, setAttendanceEditDraft] = useState<AttendanceDraft>({ clientName: '', serviceIds: [], paymentMethod: 'transfer', status: 'performed' });
+  const [attendanceEditDraft, setAttendanceEditDraft] = useState<AttendanceDraft>({ clientName: '', serviceIds: [], paymentMethod: 'transfer', status: 'performed', amount: '' });
   const [now, setNow] = useState(() => Date.now());
   const [dailySummary, setDailySummary] = useState<DailySummary | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
@@ -961,9 +984,12 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
   }
 
   useEffect(() => {
-    if (!serviceId) {
+    const senaSelected = isSenaSelection(selectedServiceIds);
+    const amountCents = senaSelected ? pesosToCents(senaAmount) : undefined;
+    if (!serviceId || (senaSelected && amountCents === undefined)) {
       setQuote(null);
       setQuoteError('');
+      setQuoteLoading(false);
       return;
     }
     const controller = new AbortController();
@@ -974,11 +1000,16 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
       method: 'POST',
       credentials: 'include',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ serviceIds: selectedServiceIds, paymentMethod, status }),
+      body: JSON.stringify({
+        serviceIds: selectedServiceIds,
+        paymentMethod,
+        status: senaSelected ? 'performed' : status,
+        ...(amountCents !== undefined ? { amountCents } : {})
+      }),
       signal: controller.signal
     }).then(async (response) => {
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error?.message ?? 'No se pudo calcular la cotización.');
+      if (!response.ok) throw new Error(data.error?.fields?.amountCents ?? data.error?.message ?? 'No se pudo calcular la cotización.');
       setQuote(data.quote ?? null);
     }).catch((reason: unknown) => {
       if (reason instanceof DOMException && reason.name === 'AbortError') return;
@@ -988,10 +1019,10 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
       if (!controller.signal.aborted) setQuoteLoading(false);
     });
     return () => controller.abort();
-  }, [selectedServiceIds, paymentMethod, status]);
+  }, [selectedServiceIds, paymentMethod, status, senaAmount]);
 
   async function saveAttendance(event: React.FormEvent, draft?: AttendanceDraft) {
-    const values = draft ?? { clientName, serviceIds: selectedServiceIds, paymentMethod, status };
+    const values = draft ?? { clientName, serviceIds: selectedServiceIds, paymentMethod, status, amount: senaAmount };
     const attendanceId = editingId ?? attendanceToEdit?.id;
     event.preventDefault(); setSaving(true); setError(''); setFieldErrors({});
     if (dailyClosure && !dailyClosure.reopenedAt && selectedDate === todayInArgentina()) {
@@ -1001,7 +1032,7 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
     try {
       const response = await fetch(`${API}/attendances${attendanceId ? `/${attendanceId}` : ''}`, {
         method: attendanceId ? 'PATCH' : 'POST', credentials: 'include', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(values)
+        body: JSON.stringify(attendancePayload(values))
       });
       const data = await response.json();
       if (!response.ok) {
@@ -1015,20 +1046,22 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
         .then((summaryResponse) => summaryResponse.ok ? summaryResponse.json() : null)
         .then((summaryData) => summaryData && setDailySummary(summaryData))
         .catch(() => undefined);
-      setClientName(''); setSelectedServiceIds([]); setPaymentMethod('transfer'); setStatus('performed'); setEditingId(null);
+      setClientName(''); setSelectedServiceIds([]); setPaymentMethod('transfer'); setStatus('performed'); setSenaAmount(''); setEditingId(null);
       setAttendanceToEdit(null);
-      setAttendanceEditDraft({ clientName: '', serviceIds: [], paymentMethod: 'transfer', status: 'performed' });
+      setAttendanceEditDraft({ clientName: '', serviceIds: [], paymentMethod: 'transfer', status: 'performed', amount: '' });
       showSuccess(attendanceId ? 'Atención actualizada correctamente.' : 'Atención registrada correctamente.');
     } catch { setError('No se pudo conectar con la aplicación.'); }
     finally { setSaving(false); }
   }
 
   function editAttendance(attendance: Attendance) {
+    const serviceIds = attendance.serviceIds?.length ? attendance.serviceIds : [attendance.serviceId];
     setAttendanceEditDraft({
       clientName: attendance.clientName,
-      serviceIds: attendance.serviceIds?.length ? attendance.serviceIds : [attendance.serviceId],
+      serviceIds,
       paymentMethod: attendance.paymentMethod,
-      status: attendance.status
+      status: attendance.status,
+      amount: isSenaSelection(serviceIds) ? String(attendance.finalAmountCents / 100) : ''
     });
     setError('');
     setAttendanceToEdit(attendance);
@@ -1088,14 +1121,13 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
     {(adminTab === 'attendance' || (!isAdmin && adminTab === 'products')) && (isAdmin ? <PendingRemittanceNotice pending={pendingRemittances} saving={pendingRemittanceSaving} onMark={markPendingRemittance} /> : <PendingOwnRemittanceNotice pending={pendingRemittances} saving={pendingRemittanceSaving} onMark={markPendingRemittance} />)}
     <div className={`page-content ${adminTab === 'remittances' ? 'admin-page' : (!isAdmin || adminTab === 'attendance') ? 'attendance-page' : 'admin-page'}`}><>{adminTab === 'attendance' && <section className="day-summary" aria-labelledby="daily-summary-title"><div className="summary-heading"><div><h2 id="daily-summary-title">{viewingSelf ? 'Mi resumen del día' : `Día de ${viewedPerson?.employeeName ?? ''}`}</h2><p className="muted">{viewingSelf ? 'Tus atenciones y tu facturación del día seleccionado.' : `Atenciones y facturación de ${viewedPerson?.employeeName ?? 'la empleada'} el día seleccionado.`}</p></div><div className="date-filter global-date-filter">{isAdmin && <><label htmlFor="summary-employee">Empleada</label><select id="summary-employee" value={viewedEmployeeId} onChange={(event) => viewEmployeeDay(event.target.value)}>{summaryPeople.length === 0 ? <option value={user.id}>{user.displayName}</option> : summaryPeople.map((person) => <option key={person.employeeId} value={person.employeeId}>{person.employeeName}</option>)}</select></>}<label htmlFor="summary-date">Fecha</label><input id="summary-date" type="date" value={selectedDate} onChange={(event) => setSelectedDate(event.target.value)} /><button type="button" className="secondary" onClick={() => setSelectedDate(todayInArgentina())}>Hoy</button>{summaryLoading && <span className="summary-loading">Cargando…</span>}</div></div>{summaryError ? <p className="error" role="alert">{summaryError}</p> : dailySummary && <><div className="summary-totals"><span><strong>{ownPerformed}</strong> realizadas</span><span><strong>{formatAmount(ownBilled)}</strong> atenciones facturadas</span>{!isAdmin && <span><strong>{formatAmount(ownAttendanceKept)}</strong> me queda · atenciones</span>}{(ownProductQuantity > 0 || ownProductBilled > 0) && <><span><strong>{ownProductQuantity}</strong> productos vendidos</span><span><strong>{formatAmount(ownProductBilled)}</strong> productos facturados</span>{!isAdmin && <span><strong>{formatAmount(ownProductKept)}</strong> me queda · productos</span>}</>}{ownCommonBox > 0 && <span><strong>{formatAmount(ownCommonBox)}</strong> caja común</span>}{!isAdmin && <span><strong>{formatAmount(ownAttendanceKept + ownProductKept)}</strong> mi total del día</span>}</div><div className="summary-payments" aria-label="Plata del día por medio de pago"><span><strong>{formatAmount(ownCash)}</strong> efectivo</span><span><strong>{formatAmount(ownTransfer)}</strong> transferencia</span><span><strong>{formatAmount(ownCash + ownTransfer)}</strong> total</span></div><details className="summary-attendances" open={summaryDetailOpen} onToggle={(event) => setSummaryDetailOpen(event.currentTarget.open)}><summary>{viewingSelf ? `Ver detalle de clientas (${ownAttendances.length})` : `Atenciones de ${viewedPerson?.employeeName ?? ''} (${ownAttendances.length}) · para NANI ${formatAmount(viewedOwedAttentions)}`}</summary>{ownAttendances.map((attendance) => <div className="summary-attendance" key={attendance.id}><div><strong>{attendance.clientName}</strong><span>{attendance.serviceName}</span></div><div><b>{attendance.status === 'performed' ? formatAmount(attendance.finalAmountCents) : 'Sin cargo'}</b><span>{formatDisplayTime(attendance.createdAt)} · {attendance.paymentMethod === 'cash' ? 'Efectivo' : 'Transferencia'}{!viewingSelf && attendance.status === 'performed' ? ` · para NANI ${formatAmount(attendance.amountToNaniCents)}` : ''}</span></div></div>)}</details></>}{isAdmin && <DailyClosureControls closure={dailyClosure} saving={closureSaving} error={closureError} onConfirm={confirmDailyClosure} onReopen={reopenDailyClosure} />}</section>}{adminTab !== 'remittances' && (!isAdmin || adminTab === 'attendance') && <><section className="welcome"><h2>{editingId ? 'Editar atención' : isAdmin ? 'Nueva atención de NANI' : 'Nueva atención'}</h2><form onSubmit={saveAttendance} noValidate>
         <label htmlFor="client-name">Clienta</label><input id="client-name" value={clientName} onChange={(event) => setClientName(event.target.value)} placeholder="Nombre completo" required aria-describedby={fieldErrors.clientName ? 'client-name-error' : undefined} aria-invalid={Boolean(fieldErrors.clientName)} />{fieldErrors.clientName && <p id="client-name-error" className="error" role="alert">{fieldErrors.clientName}</p>}
-        <label>Servicios</label><details ref={servicePickerRef} className={`service-picker ${fieldErrors.serviceIds ? 'picker-invalid' : ''}`}><summary>{selectedServiceIds.length === 0 ? 'Seleccioná uno o varios servicios' : `${selectedServiceIds.length} servicio${selectedServiceIds.length === 1 ? '' : 's'} seleccionado${selectedServiceIds.length === 1 ? '' : 's'}`}</summary><div className="service-picker-options">{services.map((service) => <label key={service.id}><input type="checkbox" checked={selectedServiceIds.includes(service.id)} onChange={(event) => setSelectedServiceIds(event.target.checked ? [...selectedServiceIds, service.id] : selectedServiceIds.filter((id) => id !== service.id))} /><span>{service.name}<small>{formatAmount(service.baseAmountCents)}</small></span></label>)}</div></details>{selectedServiceIds.length > 0 && <div className="selected-services">{selectedServiceIds.map((id) => services.find((service) => service.id === id)).filter((service): service is Service => Boolean(service)).map((service) => <span key={service.id}>{service.name}<button type="button" aria-label={`Quitar ${service.name}`} onClick={() => setSelectedServiceIds((current) => current.filter((selectedId) => selectedId !== service.id))}>×</button></span>)}</div>}{fieldErrors.serviceIds && <p id="service-error" className="error" role="alert">{fieldErrors.serviceIds}</p>}
+        <label>Servicios</label><details ref={servicePickerRef} className={`service-picker ${fieldErrors.serviceIds ? 'picker-invalid' : ''}`}><summary>{selectedServiceIds.length === 0 ? 'Seleccioná uno o varios servicios' : `${selectedServiceIds.length} servicio${selectedServiceIds.length === 1 ? '' : 's'} seleccionado${selectedServiceIds.length === 1 ? '' : 's'}`}</summary><div className="service-picker-options">{services.map((service) => <label key={service.id}><input type="checkbox" checked={selectedServiceIds.includes(service.id)} onChange={(event) => setSelectedServiceIds(toggleServiceIds(selectedServiceIds, service.id, event.target.checked))} /><span>{service.name}{service.id !== 'sena' && <small>{formatAmount(service.baseAmountCents)}</small>}</span></label>)}</div></details>{selectedServiceIds.length > 0 && <div className="selected-services">{selectedServiceIds.map((id) => services.find((service) => service.id === id)).filter((service): service is Service => Boolean(service)).map((service) => <span key={service.id}>{service.name}<button type="button" aria-label={`Quitar ${service.name}`} onClick={() => setSelectedServiceIds((current) => current.filter((selectedId) => selectedId !== service.id))}>×</button></span>)}</div>}{fieldErrors.serviceIds && <p id="service-error" className="error" role="alert">{fieldErrors.serviceIds}</p>}
         <label htmlFor="payment">Medio de pago</label><select id="payment" value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value as 'cash' | 'transfer')} aria-describedby={fieldErrors.paymentMethod ? 'payment-error' : undefined} aria-invalid={Boolean(fieldErrors.paymentMethod)}><option value="transfer">Transferencia</option><option value="cash">Efectivo</option></select>
         {fieldErrors.paymentMethod && <p id="payment-error" className="error" role="alert">{fieldErrors.paymentMethod}</p>}
-        <label htmlFor="status">Estado</label><select id="status" value={status} onChange={(event) => setStatus(event.target.value as Attendance['status'])} aria-describedby={fieldErrors.status ? 'status-error' : undefined} aria-invalid={Boolean(fieldErrors.status)}><option value="performed">Realizada</option><option value="cancelled">Cancelada</option><option value="absent">Ausente</option></select>
-        {fieldErrors.status && <p id="status-error" className="error" role="alert">{fieldErrors.status}</p>}
+        {isSenaSelection(selectedServiceIds) ? <><label htmlFor="sena-amount">Valor (pesos)</label><input id="sena-amount" inputMode="decimal" value={senaAmount} onChange={(event) => setSenaAmount(event.target.value)} placeholder="0" aria-describedby={fieldErrors.amountCents ? 'sena-amount-error' : undefined} aria-invalid={Boolean(fieldErrors.amountCents)} />{fieldErrors.amountCents && <p id="sena-amount-error" className="error" role="alert">{fieldErrors.amountCents}</p>}</> : <><label htmlFor="status">Estado</label><select id="status" value={status} onChange={(event) => setStatus(event.target.value as Attendance['status'])} aria-describedby={fieldErrors.status ? 'status-error' : undefined} aria-invalid={Boolean(fieldErrors.status)}><option value="performed">Realizada</option><option value="cancelled">Cancelada</option><option value="absent">Ausente</option></select>{fieldErrors.status && <p id="status-error" className="error" role="alert">{fieldErrors.status}</p>}</>}
         <section className="quote" aria-live="polite" aria-labelledby="quote-title">
           <h3 id="quote-title">Resumen</h3>
-          {!serviceId ? <p className="muted">Elegí un servicio para ver el importe.</p> : quoteLoading ? <p className="muted">Calculando…</p> : quoteError ? <p className="error">{quoteError}</p> : quote && <div className="quote-lines">
+          {!serviceId ? <p className="muted">Elegí un servicio para ver el importe.</p> : isSenaSelection(selectedServiceIds) && pesosToCents(senaAmount) === undefined ? <p className="muted">Ingresá un valor mayor a cero.</p> : quoteLoading ? <p className="muted">Calculando…</p> : quoteError ? <p className="error">{quoteError}</p> : quote && <div className="quote-lines">
             <span>Precio base <strong>{formatAmount(quote.baseAmountCents)}</strong></span>
             <span>Descuento <strong>{formatAmount(quote.discountCents)}</strong></span>
             <span>Precio final <strong>{formatAmount(quote.finalAmountCents)}</strong></span>
@@ -1103,7 +1135,7 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
             {user.id !== 'nani' && quote.amountToNaniCents > 0 && <span>Entregar a NANI <strong>{formatAmount(quote.amountToNaniCents)}</strong></span>}
           </div>}
         </section>
-        {error && <p className="error" role="alert">{error}</p>}<div className="home-actions"><button disabled={saving || !quote} type="submit">{saving ? 'Guardando…' : editingId ? 'Guardar cambios' : 'Guardar atención'}</button>{editingId && <button className="secondary" type="button" onClick={() => { setEditingId(null); setClientName(''); setSelectedServiceIds([]); setStatus('performed'); setError(''); }}>Cancelar edición</button>}</div>
+        {error && <p className="error" role="alert">{error}</p>}<div className="home-actions"><button disabled={saving || !quote} type="submit">{saving ? 'Guardando…' : editingId ? 'Guardar cambios' : 'Guardar atención'}</button>{editingId && <button className="secondary" type="button" onClick={() => { setEditingId(null); setClientName(''); setSelectedServiceIds([]); setStatus('performed'); setSenaAmount(''); setError(''); }}>Cancelar edición</button>}</div>
       </form></section>
       <section className="recent" aria-labelledby="recent-title"><div className="section-heading"><h2 id="recent-title">Mis atenciones</h2></div>{recentLoading ? <p className="muted" role="status">Cargando tus atenciones…</p> : loadError ? <p className="error" role="alert">{loadError}</p> : attendances.length === 0 ? <p className="muted" role="status">Todavía no registraste atenciones.</p> : visibleAttendances.length === 0 ? <p className="muted" role="status">No hay atenciones para esta fecha.</p> : visibleAttendances.map((attendance) => {
         const dayClosed = Boolean(dailyClosure && !dailyClosure.reopenedAt && businessDate(attendance.createdAt) === dailyClosure.businessDate);
@@ -1257,7 +1289,7 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
       {isAdmin && productToDelete && <ProductDeleteModal product={productToDelete} saving={productSaving} onCancel={() => setProductToDelete(null)} onConfirm={deleteProduct} />}
       {saleToCancel && <SaleCancelModal sale={saleToCancel} saving={productSaving} onCancel={() => setSaleToCancel(null)} onConfirm={cancelProductSale} />}
       {saleToEdit && <ProductSaleEditModal sale={saleToEdit} products={products} clientName={productClientName} paymentMethod={productPaymentMethod} quantities={productQuantities} saving={productSaving} onClientNameChange={setProductClientName} onPaymentMethodChange={setProductPaymentMethod} onQuantityChange={(productId, quantity) => setProductQuantities((current) => ({ ...current, [productId]: quantity }))} onCancel={() => { setSaleToEdit(null); setEditingProductSaleId(null); }} onSubmit={saveProductSale} />}
-      {attendanceToEdit && <AttendanceEditModal attendance={attendanceToEdit} services={services} clientName={attendanceEditDraft.clientName} selectedServiceIds={attendanceEditDraft.serviceIds} paymentMethod={attendanceEditDraft.paymentMethod} status={attendanceEditDraft.status} saving={saving} onClientNameChange={(value) => setAttendanceEditDraft((current) => ({ ...current, clientName: value }))} onServiceToggle={(serviceId, enabled) => setAttendanceEditDraft((current) => ({ ...current, serviceIds: enabled ? [...new Set([...current.serviceIds, serviceId])] : current.serviceIds.filter((id) => id !== serviceId) }))} onPaymentMethodChange={(value) => setAttendanceEditDraft((current) => ({ ...current, paymentMethod: value }))} onStatusChange={(value) => setAttendanceEditDraft((current) => ({ ...current, status: value }))} onCancel={() => { setAttendanceToEdit(null); setEditingId(null); }} onSubmit={(event) => saveAttendance(event, attendanceEditDraft)} />}
+      {attendanceToEdit && <AttendanceEditModal attendance={attendanceToEdit} services={services} clientName={attendanceEditDraft.clientName} selectedServiceIds={attendanceEditDraft.serviceIds} paymentMethod={attendanceEditDraft.paymentMethod} status={attendanceEditDraft.status} amount={attendanceEditDraft.amount} saving={saving} error={error} amountError={fieldErrors.amountCents} onClientNameChange={(value) => setAttendanceEditDraft((current) => ({ ...current, clientName: value }))} onServiceToggle={(serviceId, enabled) => setAttendanceEditDraft((current) => ({ ...current, serviceIds: toggleServiceIds(current.serviceIds, serviceId, enabled) }))} onPaymentMethodChange={(value) => setAttendanceEditDraft((current) => ({ ...current, paymentMethod: value }))} onStatusChange={(value) => setAttendanceEditDraft((current) => ({ ...current, status: value }))} onAmountChange={(value) => setAttendanceEditDraft((current) => ({ ...current, amount: value }))} onCancel={() => { setAttendanceToEdit(null); setEditingId(null); }} onSubmit={(event) => saveAttendance(event, attendanceEditDraft)} />}
       {isAdmin && serviceToDelete && <ServiceDeleteModal service={serviceToDelete} saving={catalogSaving} onCancel={() => setServiceToDelete(null)} onConfirm={deleteCatalogService} />}
     </></div>
   </main>;
@@ -1344,21 +1376,26 @@ function ProductSaleEditModal({ sale, products, clientName, paymentMethod, quant
   </div>;
 }
 
-function AttendanceEditModal({ attendance, services, clientName, selectedServiceIds, paymentMethod, status, saving, onClientNameChange, onServiceToggle, onPaymentMethodChange, onStatusChange, onCancel, onSubmit }: {
+function AttendanceEditModal({ attendance, services, clientName, selectedServiceIds, paymentMethod, status, amount, saving, error, amountError, onClientNameChange, onServiceToggle, onPaymentMethodChange, onStatusChange, onAmountChange, onCancel, onSubmit }: {
   attendance: Attendance;
   services: Service[];
   clientName: string;
   selectedServiceIds: string[];
   paymentMethod: Attendance['paymentMethod'];
   status: Attendance['status'];
+  amount: string;
   saving: boolean;
+  error: string;
+  amountError?: string;
   onClientNameChange: (value: string) => void;
   onServiceToggle: (serviceId: string, enabled: boolean) => void;
   onPaymentMethodChange: (value: Attendance['paymentMethod']) => void;
   onStatusChange: (value: Attendance['status']) => void;
+  onAmountChange: (value: string) => void;
   onCancel: () => void;
   onSubmit: (event: React.FormEvent) => void;
 }) {
+  const sena = isSenaSelection(selectedServiceIds);
   return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}>
     <section className="confirm-modal attendance-edit-modal" role="dialog" aria-modal="true" aria-labelledby="edit-attendance-title">
       <p className="eyebrow">Editar atención</p>
@@ -1367,7 +1404,8 @@ function AttendanceEditModal({ attendance, services, clientName, selectedService
         <label htmlFor="edit-attendance-client">Clienta</label><input id="edit-attendance-client" value={clientName} onChange={(event) => onClientNameChange(event.target.value)} required />
         <label>Servicios</label><details className="service-picker service-edit-picker"><summary>{selectedServiceIds.length === 0 ? 'Seleccioná uno o varios servicios' : `${selectedServiceIds.length} servicio${selectedServiceIds.length === 1 ? '' : 's'} seleccionado${selectedServiceIds.length === 1 ? '' : 's'}`}</summary><div className="service-picker-options">{services.map((service) => <label key={service.id}><input type="checkbox" checked={selectedServiceIds.includes(service.id)} onChange={(event) => onServiceToggle(service.id, event.target.checked)} /><span>{service.name}</span></label>)}</div></details>
         <label htmlFor="edit-attendance-payment">Medio de pago</label><select id="edit-attendance-payment" value={paymentMethod} onChange={(event) => onPaymentMethodChange(event.target.value as Attendance['paymentMethod'])}><option value="transfer">Transferencia</option><option value="cash">Efectivo</option></select>
-        <label htmlFor="edit-attendance-status">Estado</label><select id="edit-attendance-status" value={status} onChange={(event) => onStatusChange(event.target.value as Attendance['status'])}><option value="performed">Realizada</option><option value="cancelled">Cancelada</option><option value="absent">Ausente</option></select>
+        {sena ? <><label htmlFor="edit-sena-amount">Valor (pesos)</label><input id="edit-sena-amount" inputMode="decimal" value={amount} onChange={(event) => onAmountChange(event.target.value)} aria-invalid={Boolean(amountError)} />{amountError && <p className="error" role="alert">{amountError}</p>}</> : <><label htmlFor="edit-attendance-status">Estado</label><select id="edit-attendance-status" value={status} onChange={(event) => onStatusChange(event.target.value as Attendance['status'])}><option value="performed">Realizada</option><option value="cancelled">Cancelada</option><option value="absent">Ausente</option></select></>}
+        {error && <p className="error" role="alert">{error}</p>}
         <div className="modal-actions"><button className="secondary" type="button" onClick={onCancel} disabled={saving}>Cancelar</button><button type="submit" disabled={saving}>{saving ? 'Guardando…' : 'Guardar cambios'}</button></div>
       </form>
     </section>

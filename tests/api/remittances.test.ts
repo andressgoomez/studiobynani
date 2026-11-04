@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { PrismaClient, type DailyRemittance } from '@prisma/client';
 import { buildApp } from '../../apps/api/src/app.js';
 
@@ -16,6 +16,29 @@ describe('entregas', () => {
   const apps: Awaited<ReturnType<typeof buildApp>>[] = [];
   const clients: PrismaClient[] = [];
   let sharedApp: Awaited<ReturnType<typeof buildApp>> | null = null;
+  let addedPerfilado = false;
+  beforeAll(async () => {
+    const prisma = new PrismaClient();
+    try {
+      const lula = await prisma.user.findUniqueOrThrow({ where: { id: 'lula' }, include: { services: { select: { id: true } } } });
+      if (!lula.services.some((service) => service.id === 'perfilado-cejas')) {
+        await prisma.user.update({ where: { id: 'lula' }, data: { services: { connect: { id: 'perfilado-cejas' } } } });
+        addedPerfilado = true;
+      }
+    } finally {
+      await prisma.$disconnect();
+    }
+  });
+  afterAll(async () => {
+    if (!addedPerfilado) return;
+    const prisma = new PrismaClient();
+    try {
+      const lula = await prisma.user.findUnique({ where: { id: 'lula' }, include: { services: { where: { id: 'perfilado-cejas' }, select: { id: true } } } });
+      if (lula?.services.length) await prisma.user.update({ where: { id: 'lula' }, data: { services: { disconnect: { id: 'perfilado-cejas' } } } });
+    } finally {
+      await prisma.$disconnect();
+    }
+  });
   afterEach(async () => {
     sharedApp = null;
     await Promise.all(apps.splice(0).map((app) => app.close()));

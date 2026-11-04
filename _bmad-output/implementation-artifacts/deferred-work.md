@@ -103,3 +103,11 @@
 - source_spec: `_bmad-output/implementation-artifacts/spec-precio-efectivo-combo-perfecto.md`
   summary: La lista de precios de las reglas sigue sin coincidir con el catálogo en código en servicios que no son el Combo Perfecto.
   evidence: Maquillaje social, maquillaje + perfilado y las limpiezas ya diferían entre `financial-rules.md` e `INITIAL_SERVICES` antes de fijar el efectivo del Combo Perfecto.
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-sena-precio-modificable.md`
+  summary: Una empleada que no es NANI, LULA, LOLA ni LEDIS no tiene porcentaje, y guardar su seña calcula una comisión inválida.
+  evidence: `commissionRates` ya cubría solo esos cuatro ids para cualquier servicio. El encargo no define otro porcentaje. Esta historia les asigna Seña, así que el alta de una empleada nueva puede fallar.
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-sena-precio-modificable.md`
+  summary: No hay una prueba de que el selector deje sola a la seña al tildarla.
+  evidence: `toggleServiceIds` vive en la pantalla y la suite no la monta. Si se mezclan dos servicios, el alta ya responde 400.

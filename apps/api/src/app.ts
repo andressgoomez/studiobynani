@@ -66,6 +66,22 @@ function requestedServiceIds(body: { serviceId?: unknown; serviceIds?: unknown }
   return typeof body.serviceId === 'string' && body.serviceId ? [body.serviceId] : [];
 }
 
+function mixedSena(serviceIds: string[]) {
+  return serviceIds.includes('sena') && serviceIds.some((serviceId) => serviceId !== 'sena');
+}
+
+function parseSenaAmount(value: unknown): { state: 'missing' } | { state: 'invalid' } | { state: 'ok'; cents: number } {
+  if (value === undefined) return { state: 'missing' };
+  if (typeof value !== 'number' || !Number.isFinite(value)) return { state: 'invalid' };
+  const cents = Math.round(value);
+  if (cents <= 0) return { state: 'invalid' };
+  return { state: 'ok', cents };
+}
+
+function rawAmountCents(body: object) {
+  return (body as { amountCents?: unknown }).amountCents;
+}
+
 type ServiceDb = PrismaClient | Prisma.TransactionClient;
 
 class InvalidServiceOrder extends Error {}
@@ -190,6 +206,16 @@ export function buildApp(): FastifyInstance {
         const ordered = [...stored].sort((left, right) => Number(right.active) - Number(left.active)
           || (left.category < right.category ? -1 : left.category > right.category ? 1 : left.name < right.name ? -1 : left.name > right.name ? 1 : left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
         await writeServiceOrder(transaction, ordered.map((service) => service.id));
+      }
+      const sena = await transaction.service.findUnique({ where: { id: 'sena' }, include: { employees: { select: { id: true } } } });
+      if (sena && sena.employees.length === 0) {
+        const activeUsers = await transaction.user.findMany({ where: { active: true }, select: { id: true } });
+        if (activeUsers.length) {
+          await transaction.service.update({
+            where: { id: 'sena' },
+            data: { employees: { connect: activeUsers.map((user) => ({ id: user.id })) } }
+          });
+        }
       }
     });
   });
@@ -422,7 +448,7 @@ export function buildApp(): FastifyInstance {
     return { services: persisted.map((service) => ({ ...service, enabledFor: [session.id] })) };
   });
 
-  app.post<{ Body: { serviceId?: unknown; serviceIds?: unknown; paymentMethod?: unknown; status?: unknown } }>('/api/v1/attendances/quote', async (request, reply) => {
+  app.post<{ Body: { serviceId?: unknown; serviceIds?: unknown; paymentMethod?: unknown; status?: unknown; amountCents?: unknown } }>('/api/v1/attendances/quote', async (request, reply) => {
     const session = await requireSession(request, reply);
     if (!session) return;
     if (!can(session, 'attendance:write:own')) {
@@ -432,6 +458,7 @@ export function buildApp(): FastifyInstance {
     const fields: Record<string, string> = {};
     const serviceIds = requestedServiceIds(body);
     if (serviceIds.length === 0) fields.serviceIds = 'Elegí al menos un servicio.';
+    if (mixedSena(serviceIds)) fields.serviceIds = 'Dejá solo la seña.';
     if (body.paymentMethod !== 'cash' && body.paymentMethod !== 'transfer') fields.paymentMethod = 'Elegí efectivo o transferencia.';
     if (body.status !== undefined && body.status !== 'performed' && body.status !== 'cancelled' && body.status !== 'absent') fields.status = 'Elegí un estado válido.';
     if (Object.keys(fields).length) return validation(reply, fields);
@@ -444,12 +471,16 @@ export function buildApp(): FastifyInstance {
 
     const services = await prisma.service.findMany({ where: { id: { in: serviceIds }, active: true, employees: { some: { id: session.id } } } });
     if (services.length !== serviceIds.length) return validation(reply, { serviceIds: 'Todos los servicios deben estar habilitados para tu usuario.' });
+    const senaOnly = serviceIds.length === 1 && serviceIds[0] === 'sena';
+    const parsedAmount = parseSenaAmount(rawAmountCents(body));
+    if (senaOnly && parsedAmount.state !== 'ok') return validation(reply, { amountCents: 'Ingresá un valor mayor a cero.' });
+    const status = (senaOnly ? 'performed' : (body.status ?? 'performed')) as 'performed' | 'cancelled' | 'absent';
 
     return {
       quote: {
         serviceId: services[0].id,
         serviceName: services.map((service) => service.name).join(' + '),
-        ...calculateAttendanceBundleAmounts(session.id, services, body.paymentMethod as 'cash' | 'transfer', (body.status ?? 'performed') as 'performed' | 'cancelled' | 'absent')
+        ...calculateAttendanceBundleAmounts(session.id, services, body.paymentMethod as 'cash' | 'transfer', status, senaOnly && parsedAmount.state === 'ok' ? parsedAmount.cents : undefined)
       }
     };
   });
@@ -466,14 +497,18 @@ export function buildApp(): FastifyInstance {
     const fields: Record<string, string> = {};
     if (!clientName) fields.clientName = 'Ingresá el nombre completo de la clienta.';
     if (serviceIds.length === 0) fields.serviceIds = 'Elegí al menos un servicio.';
+    if (mixedSena(serviceIds)) fields.serviceIds = 'Dejá solo la seña.';
     if (body.paymentMethod !== 'cash' && body.paymentMethod !== 'transfer') fields.paymentMethod = 'Elegí efectivo o transferencia.';
     if (body.status !== undefined && body.status !== 'performed' && body.status !== 'cancelled' && body.status !== 'absent') fields.status = 'Elegí un estado válido.';
     if (Object.keys(fields).length) return validation(reply, fields);
 
     const services = await prisma.service.findMany({ where: { id: { in: serviceIds }, active: true, employees: { some: { id: session.id } } } });
     if (services.length !== serviceIds.length) return validation(reply, { serviceIds: 'Todos los servicios deben estar habilitados para tu usuario.' });
-    const status = body.status ?? 'performed';
-    const amounts = calculateAttendanceBundleAmounts(session.id, services, body.paymentMethod!, status);
+    const senaOnly = serviceIds.length === 1 && serviceIds[0] === 'sena';
+    const parsedAmount = parseSenaAmount(rawAmountCents(body));
+    if (senaOnly && parsedAmount.state !== 'ok') return validation(reply, { amountCents: 'Ingresá un valor mayor a cero.' });
+    const status = senaOnly ? 'performed' : (body.status ?? 'performed');
+    const amounts = calculateAttendanceBundleAmounts(session.id, services, body.paymentMethod!, status, senaOnly && parsedAmount.state === 'ok' ? parsedAmount.cents : undefined);
     const createdAt = new Date().toISOString();
     const attendance: Attendance = {
       id: randomUUID(),
@@ -1283,15 +1318,29 @@ export function buildApp(): FastifyInstance {
     const fields: Record<string, string> = {};
     if (!clientName) fields.clientName = 'Ingresá el nombre completo de la clienta.';
     if (serviceIds.length === 0) fields.serviceIds = 'Elegí al menos un servicio.';
+    if (mixedSena(serviceIds)) fields.serviceIds = 'Dejá solo la seña.';
     if (body.paymentMethod !== 'cash' && body.paymentMethod !== 'transfer') fields.paymentMethod = 'Elegí efectivo o transferencia.';
     if (body.status !== undefined && body.status !== 'performed' && body.status !== 'cancelled' && body.status !== 'absent') fields.status = 'Elegí un estado válido.';
     if (Object.keys(fields).length) return validation(reply, fields);
 
     const services = await prisma.service.findMany({ where: { id: { in: serviceIds }, active: true, employees: { some: { id: session.id } } } });
     if (services.length !== serviceIds.length) return validation(reply, { serviceIds: 'Todos los servicios deben estar habilitados para tu usuario.' });
+    const senaOnly = serviceIds.length === 1 && serviceIds[0] === 'sena';
+    const parsedAmount = parseSenaAmount(rawAmountCents(body));
+    const previouslySena = storedServiceIds(attendance).length === 1 && storedServiceIds(attendance)[0] === 'sena';
+    if (senaOnly && parsedAmount.state === 'invalid') return validation(reply, { amountCents: 'Ingresá un valor mayor a cero.' });
+    if (senaOnly && parsedAmount.state === 'missing' && !previouslySena) return validation(reply, { amountCents: 'Ingresá un valor mayor a cero.' });
     const paymentMethod = body.paymentMethod as 'cash' | 'transfer';
-    const status = (body.status ?? attendance.status) as Attendance['status'];
-    const amounts = calculateAttendanceBundleAmounts(session.id, services, paymentMethod, status);
+    const status = (senaOnly ? 'performed' : (body.status ?? attendance.status)) as Attendance['status'];
+    const amounts = senaOnly && parsedAmount.state === 'missing'
+      ? {
+          baseAmountCents: attendance.baseAmountCents,
+          discountCents: attendance.discountCents,
+          finalAmountCents: attendance.finalAmountCents,
+          commissionCents: attendance.commissionCents,
+          amountToNaniCents: attendance.amountToNaniCents
+        }
+      : calculateAttendanceBundleAmounts(session.id, services, paymentMethod, status, senaOnly && parsedAmount.state === 'ok' ? parsedAmount.cents : undefined);
     const updated = await prisma.attendance.update({
       where: { id: attendance.id },
       data: {
@@ -1369,7 +1418,10 @@ export function buildApp(): FastifyInstance {
     if (!/^\d{4}$/.test(pin)) fields.pin = 'El PIN debe tener exactamente 4 dígitos.';
     if (Object.keys(fields).length) return validation(reply, fields);
     const employee = await prisma.user.create({
-      data: { id: randomUUID(), displayName, role: 'EMPLOYEE', active: true, pinHash: hashPin(pin) },
+      data: {
+        id: randomUUID(), displayName, role: 'EMPLOYEE', active: true, pinHash: hashPin(pin),
+        services: { connect: { id: 'sena' } }
+      },
       select: { id: true, displayName: true, role: true, active: true }
     });
     await audit(session.id, 'employee.created', 'User', employee.id, { displayName });
