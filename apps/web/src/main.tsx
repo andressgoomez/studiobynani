@@ -2,7 +2,7 @@ import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Attendance, ManagedEmployee, PublicUser, Service } from '@studiobynani/contracts';
 import './styles.css';
-import { pesosToCents } from './pesos';
+import { pesosToCents } from './pesos.js';
 
 const API = '/api/v1';
 type Quote = Pick<Attendance, 'serviceId' | 'serviceName' | 'baseAmountCents' | 'discountCents' | 'finalAmountCents' | 'commissionCents' | 'amountToNaniCents'>;
