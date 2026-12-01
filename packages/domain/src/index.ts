@@ -43,7 +43,7 @@ export const INITIAL_SERVICES: readonly Service[] = [
     id: 'perfilado-cejas',
     name: 'Perfilado de cejas 🪄 (ef 10% off)',
     category: 'Cejas, pestañas, makeup 💄🦋',
-    baseAmountCents: 2200000,
+    baseAmountCents: 2450000,
     durationMinutes: 30,
     active: true,
     enabledFor: []
@@ -52,7 +52,7 @@ export const INITIAL_SERVICES: readonly Service[] = [
     id: 'lash-lifting',
     name: 'Lash Lifting 🙌🏽✨ (arqueado, nutrición, tinte) ( ef 10%eff)',
     category: 'Cejas, pestañas, makeup 💄🦋',
-    baseAmountCents: 3500000,
+    baseAmountCents: 3800000,
     durationMinutes: 60,
     active: true,
     enabledFor: []
@@ -61,7 +61,7 @@ export const INITIAL_SERVICES: readonly Service[] = [
     id: 'combo-ideal',
     name: 'Combo Ideal 🚀  (Perfilado de cejas + lash lifting) ( ef 10%off) c/tinte o s/tinte',
     category: 'Cejas, pestañas, makeup 💄🦋',
-    baseAmountCents: 4600000,
+    baseAmountCents: 5100000,
     durationMinutes: 90,
     active: true,
     enabledFor: []
@@ -70,7 +70,7 @@ export const INITIAL_SERVICES: readonly Service[] = [
     id: 'combo-perfecto-x3',
     name: 'Combo Perfecto x 3  ⚡️🚀⚡️( perfilado, laminado+ lash lifting c/ tinte o s/ tinte',
     category: 'Cejas, pestañas, makeup 💄🦋',
-    baseAmountCents: 5400000,
+    baseAmountCents: 6100000,
     durationMinutes: 90,
     active: true,
     enabledFor: []
@@ -79,7 +79,7 @@ export const INITIAL_SERVICES: readonly Service[] = [
     id: 'combo-full-cejas',
     name: 'COMBO FULL CEJAS⚡️     (perfilado + laminado y nutrición)',
     category: 'Cejas, pestañas, makeup 💄🦋',
-    baseAmountCents: 3800000,
+    baseAmountCents: 4250000,
     durationMinutes: 60,
     active: true,
     enabledFor: []
@@ -88,7 +88,7 @@ export const INITIAL_SERVICES: readonly Service[] = [
     id: 'combo-laminado-lifting',
     name: 'COMBO .      ( Laminado de cejas sin perfilado + Lifting con tinte',
     category: 'Cejas, pestañas, makeup 💄🦋',
-    baseAmountCents: 4300000,
+    baseAmountCents: 4650000,
     durationMinutes: 60,
     active: true,
     enabledFor: []
@@ -124,7 +124,7 @@ export const INITIAL_SERVICES: readonly Service[] = [
     id: 'laminado-cejas',
     name: 'Laminado de cejas. Off 10% efectivo',
     category: 'Cejas, pestañas, makeup',
-    baseAmountCents: 2200000,
+    baseAmountCents: 2450000,
     durationMinutes: 30,
     active: true,
     enabledFor: []
@@ -133,7 +133,7 @@ export const INITIAL_SERVICES: readonly Service[] = [
     id: 'perfi-tinte',
     name: 'PERFI + TINTE',
     category: 'Cejas, pestañas, makeup',
-    baseAmountCents: 3000000,
+    baseAmountCents: 3400000,
     durationMinutes: 45,
     active: true,
     enabledFor: []
@@ -261,9 +261,14 @@ const commissionRates: Record<UserId, number> = { nani: 100, lula: 70, lola: 60,
 
 // El 10% de estos servicios es simbólico: en efectivo se cobra un importe redondo, no el 10% exacto.
 const symbolicCashFinalCents: Partial<Record<string, number>> = {
-  'perfilado-cejas': 2_000_000,
-  'combo-ideal': 4_200_000,
-  'combo-perfecto-x3': 4_800_000
+  'perfilado-cejas': 2_200_000,
+  'laminado-cejas': 2_200_000,
+  'lash-lifting': 3_400_000,
+  'perfi-tinte': 3_100_000,
+  'combo-laminado-lifting': 4_200_000,
+  'combo-full-cejas': 3_800_000,
+  'combo-ideal': 4_600_000,
+  'combo-perfecto-x3': 5_500_000
 };
 
 export function calculateAttendanceAmounts(

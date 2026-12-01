@@ -111,3 +111,7 @@
 - source_spec: `_bmad-output/implementation-artifacts/spec-sena-precio-modificable.md`
   summary: No hay una prueba de que el selector deje sola a la seña al tildarla.
   evidence: `toggleServiceIds` vive en la pantalla y la suite no la monta. Si se mezclan dos servicios, el alta ya responde 400.
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-precios-efectivo-redondeados.md`
+  summary: La lista de maquillaje, prueba de maquillaje y servicios de LEDIS en las reglas sigue distinta del catálogo.
+  evidence: Esos precios y duraciones ya no coincidían antes de fijar el efectivo redondeado. La captura de este cambio no los incluía.

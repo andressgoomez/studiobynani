@@ -58,8 +58,8 @@ describe('atenciones', () => {
     });
     expect(transfer.statusCode).toBe(200);
     expect(transfer.json().quote).toMatchObject({
-      baseAmountCents: 2200000, discountCents: 0, finalAmountCents: 2200000,
-      commissionCents: 1540000, amountToNaniCents: 660000
+      baseAmountCents: 2450000, discountCents: 0, finalAmountCents: 2450000,
+      commissionCents: 1715000, amountToNaniCents: 735000
     });
 
     const cash = await app.inject({
@@ -68,14 +68,35 @@ describe('atenciones', () => {
     });
     expect(cash.statusCode).toBe(200);
     expect(cash.json().quote).toMatchObject({
-      discountCents: 200000, finalAmountCents: 2000000, commissionCents: 1400000, amountToNaniCents: 600000
+      discountCents: 250000, finalAmountCents: 2200000, commissionCents: 1540000, amountToNaniCents: 660000
     });
-    expect(calculateAttendanceAmounts('lola', { id: 'perfilado-cejas', name: 'Perfilado', baseAmountCents: 2200000 }, 'cash', 'performed')).toMatchObject({
-      discountCents: 200000, finalAmountCents: 2000000, commissionCents: 1200000, amountToNaniCents: 800000
+    expect(calculateAttendanceAmounts('lola', { id: 'perfilado-cejas', name: 'Perfilado', baseAmountCents: 2450000 }, 'cash', 'performed')).toMatchObject({
+      discountCents: 250000, finalAmountCents: 2200000, commissionCents: 1320000, amountToNaniCents: 880000
     });
-    expect(calculateAttendanceAmounts('lula', { id: 'laminado-cejas', name: 'Laminado', baseAmountCents: 2200000 }, 'cash', 'performed')).toMatchObject({
-      discountCents: 220000, finalAmountCents: 1980000
-    });
+    for (const [id, name, base, cashFinal] of [
+      ['laminado-cejas', 'Laminado', 2_450_000, 2_200_000],
+      ['lash-lifting', 'Lash', 3_800_000, 3_400_000],
+      ['perfi-tinte', 'Perfi', 3_400_000, 3_100_000],
+      ['combo-laminado-lifting', 'Combo laminado', 4_650_000, 4_200_000],
+      ['combo-full-cejas', 'Full', 4_250_000, 3_800_000]
+    ] as const) {
+      const commissionCents = Math.round(cashFinal * 0.7);
+      expect(calculateAttendanceAmounts('lula', { id, name, baseAmountCents: base }, 'transfer', 'performed')).toMatchObject({
+        discountCents: 0, finalAmountCents: base
+      });
+      expect(calculateAttendanceAmounts('lula', { id, name, baseAmountCents: base }, 'cash', 'performed')).toMatchObject({
+        discountCents: base - cashFinal, finalAmountCents: cashFinal, commissionCents, amountToNaniCents: cashFinal - commissionCents
+      });
+      expect(calculateAttendanceAmounts('ledis', { id, name, baseAmountCents: base }, 'cash', 'performed')).toMatchObject({
+        discountCents: 0, finalAmountCents: base
+      });
+      expect(calculateAttendanceAmounts('lula', { id, name, baseAmountCents: cashFinal - 100_000 }, 'cash', 'performed')).toMatchObject({
+        discountCents: 0, finalAmountCents: cashFinal - 100_000
+      });
+      expect(calculateAttendanceAmounts('lula', { id, name, baseAmountCents: cashFinal + 1_000_000 }, 'cash', 'performed')).toMatchObject({
+        discountCents: 1_000_000, finalAmountCents: cashFinal
+      });
+    }
 
     const comboTransfer = await app.inject({
       method: 'POST', url: '/api/v1/attendances/quote', headers: { cookie },
@@ -83,7 +104,7 @@ describe('atenciones', () => {
     });
     expect(comboTransfer.statusCode).toBe(200);
     expect(comboTransfer.json().quote).toMatchObject({
-      baseAmountCents: 4600000, discountCents: 0, finalAmountCents: 4600000
+      baseAmountCents: 5100000, discountCents: 0, finalAmountCents: 5100000
     });
     const comboCash = await app.inject({
       method: 'POST', url: '/api/v1/attendances/quote', headers: { cookie },
@@ -91,22 +112,22 @@ describe('atenciones', () => {
     });
     expect(comboCash.statusCode).toBe(200);
     expect(comboCash.json().quote).toMatchObject({
-      discountCents: 400000, finalAmountCents: 4200000, commissionCents: 2940000, amountToNaniCents: 1260000
+      discountCents: 500000, finalAmountCents: 4600000, commissionCents: 3220000, amountToNaniCents: 1380000
     });
-    expect(calculateAttendanceAmounts('lola', { id: 'combo-ideal', name: 'Combo Ideal', baseAmountCents: 4600000 }, 'cash', 'performed')).toMatchObject({
-      discountCents: 400000, finalAmountCents: 4200000, commissionCents: 2520000, amountToNaniCents: 1680000
+    expect(calculateAttendanceAmounts('lola', { id: 'combo-ideal', name: 'Combo Ideal', baseAmountCents: 5100000 }, 'cash', 'performed')).toMatchObject({
+      discountCents: 500000, finalAmountCents: 4600000, commissionCents: 2760000, amountToNaniCents: 1840000
     });
-    expect(calculateAttendanceAmounts('nani', { id: 'combo-ideal', name: 'Combo Ideal', baseAmountCents: 4600000 }, 'cash', 'performed')).toMatchObject({
-      discountCents: 400000, finalAmountCents: 4200000, commissionCents: 4200000, amountToNaniCents: 0
+    expect(calculateAttendanceAmounts('nani', { id: 'combo-ideal', name: 'Combo Ideal', baseAmountCents: 5100000 }, 'cash', 'performed')).toMatchObject({
+      discountCents: 500000, finalAmountCents: 4600000, commissionCents: 4600000, amountToNaniCents: 0
     });
-    expect(calculateAttendanceAmounts('ledis', { id: 'combo-ideal', name: 'Combo Ideal', baseAmountCents: 4600000 }, 'cash', 'performed')).toMatchObject({
-      discountCents: 0, finalAmountCents: 4600000
+    expect(calculateAttendanceAmounts('ledis', { id: 'combo-ideal', name: 'Combo Ideal', baseAmountCents: 5100000 }, 'cash', 'performed')).toMatchObject({
+      discountCents: 0, finalAmountCents: 5100000
     });
     expect(calculateAttendanceAmounts('lula', { id: 'combo-ideal', name: 'Combo Ideal', baseAmountCents: 4000000 }, 'cash', 'performed')).toMatchObject({
       discountCents: 0, finalAmountCents: 4000000
     });
-    expect(calculateAttendanceAmounts('lula', { id: 'combo-ideal', name: 'Combo Ideal', baseAmountCents: 5000000 }, 'cash', 'performed')).toMatchObject({
-      discountCents: 800000, finalAmountCents: 4200000
+    expect(calculateAttendanceAmounts('lula', { id: 'combo-ideal', name: 'Combo Ideal', baseAmountCents: 6000000 }, 'cash', 'performed')).toMatchObject({
+      discountCents: 1400000, finalAmountCents: 4600000
     });
 
     const perfectoTransfer = await app.inject({
@@ -115,8 +136,8 @@ describe('atenciones', () => {
     });
     expect(perfectoTransfer.statusCode).toBe(200);
     expect(perfectoTransfer.json().quote).toMatchObject({
-      baseAmountCents: 5400000, discountCents: 0, finalAmountCents: 5400000,
-      commissionCents: 3780000, amountToNaniCents: 1620000
+      baseAmountCents: 6100000, discountCents: 0, finalAmountCents: 6100000,
+      commissionCents: 4270000, amountToNaniCents: 1830000
     });
     const perfectoCash = await app.inject({
       method: 'POST', url: '/api/v1/attendances/quote', headers: { cookie },
@@ -124,25 +145,25 @@ describe('atenciones', () => {
     });
     expect(perfectoCash.statusCode).toBe(200);
     expect(perfectoCash.json().quote).toMatchObject({
-      discountCents: 600000, finalAmountCents: 4800000, commissionCents: 3360000, amountToNaniCents: 1440000
+      discountCents: 600000, finalAmountCents: 5500000, commissionCents: 3850000, amountToNaniCents: 1650000
     });
-    expect(calculateAttendanceAmounts('lola', { id: 'combo-perfecto-x3', name: 'Combo Perfecto', baseAmountCents: 5400000 }, 'cash', 'performed')).toMatchObject({
-      discountCents: 600000, finalAmountCents: 4800000, commissionCents: 2880000, amountToNaniCents: 1920000
+    expect(calculateAttendanceAmounts('lola', { id: 'combo-perfecto-x3', name: 'Combo Perfecto', baseAmountCents: 6100000 }, 'cash', 'performed')).toMatchObject({
+      discountCents: 600000, finalAmountCents: 5500000, commissionCents: 3300000, amountToNaniCents: 2200000
     });
-    expect(calculateAttendanceAmounts('nani', { id: 'combo-perfecto-x3', name: 'Combo Perfecto', baseAmountCents: 5400000 }, 'cash', 'performed')).toMatchObject({
-      discountCents: 600000, finalAmountCents: 4800000, commissionCents: 4800000, amountToNaniCents: 0
+    expect(calculateAttendanceAmounts('nani', { id: 'combo-perfecto-x3', name: 'Combo Perfecto', baseAmountCents: 6100000 }, 'cash', 'performed')).toMatchObject({
+      discountCents: 600000, finalAmountCents: 5500000, commissionCents: 5500000, amountToNaniCents: 0
     });
-    expect(calculateAttendanceAmounts('ledis', { id: 'combo-perfecto-x3', name: 'Combo Perfecto', baseAmountCents: 5400000 }, 'cash', 'performed')).toMatchObject({
-      discountCents: 0, finalAmountCents: 5400000, commissionCents: 3780000, amountToNaniCents: 1620000
+    expect(calculateAttendanceAmounts('ledis', { id: 'combo-perfecto-x3', name: 'Combo Perfecto', baseAmountCents: 6100000 }, 'cash', 'performed')).toMatchObject({
+      discountCents: 0, finalAmountCents: 6100000, commissionCents: 4270000, amountToNaniCents: 1830000
     });
     expect(calculateAttendanceAmounts('lula', { id: 'combo-perfecto-x3', name: 'Combo Perfecto', baseAmountCents: 4500000 }, 'cash', 'performed')).toMatchObject({
       discountCents: 0, finalAmountCents: 4500000
     });
-    expect(calculateAttendanceAmounts('lula', { id: 'combo-perfecto-x3', name: 'Combo Perfecto', baseAmountCents: 4800000 }, 'cash', 'performed')).toMatchObject({
-      discountCents: 0, finalAmountCents: 4800000, commissionCents: 3360000, amountToNaniCents: 1440000
+    expect(calculateAttendanceAmounts('lula', { id: 'combo-perfecto-x3', name: 'Combo Perfecto', baseAmountCents: 5500000 }, 'cash', 'performed')).toMatchObject({
+      discountCents: 0, finalAmountCents: 5500000, commissionCents: 3850000, amountToNaniCents: 1650000
     });
-    expect(calculateAttendanceAmounts('lula', { id: 'combo-perfecto-x3', name: 'Combo Perfecto', baseAmountCents: 6000000 }, 'cash', 'performed')).toMatchObject({
-      discountCents: 1200000, finalAmountCents: 4800000, commissionCents: 3360000, amountToNaniCents: 1440000
+    expect(calculateAttendanceAmounts('lula', { id: 'combo-perfecto-x3', name: 'Combo Perfecto', baseAmountCents: 7000000 }, 'cash', 'performed')).toMatchObject({
+      discountCents: 1500000, finalAmountCents: 5500000, commissionCents: 3850000, amountToNaniCents: 1650000
     });
   });
 
@@ -173,8 +194,8 @@ describe('atenciones', () => {
     });
     expect(response.statusCode).toBe(201);
     expect(response.json().attendance).toMatchObject({
-      employeeId: 'lula', clientName: 'Ana Pérez', baseAmountCents: 2200000,
-      discountCents: 200000, finalAmountCents: 2000000, commissionCents: 1400000, amountToNaniCents: 600000
+      employeeId: 'lula', clientName: 'Ana Pérez', baseAmountCents: 2450000,
+      discountCents: 250000, finalAmountCents: 2200000, commissionCents: 1540000, amountToNaniCents: 660000
     });
   });
 
@@ -338,7 +359,7 @@ describe('atenciones', () => {
     const unchanged = await app.inject({ method: 'GET', url: `/api/v1/attendances/${id}`, headers: { cookie } });
     expect(unchanged.json().attendance).toMatchObject({
       clientName: 'Cliente protegida',
-      finalAmountCents: 2200000
+      finalAmountCents: 2450000
     });
   });
 
@@ -757,7 +778,7 @@ describe('atenciones', () => {
         method: 'POST', url: '/api/v1/attendances/quote', headers: { cookie: lula.cookie },
         payload: { serviceId: 'perfilado-cejas', paymentMethod: 'cash', amountCents: 999 }
       });
-      expect(ignoredQuote.json().quote).toMatchObject({ discountCents: 200000, finalAmountCents: 2000000 });
+      expect(ignoredQuote.json().quote).toMatchObject({ discountCents: 250000, finalAmountCents: 2200000 });
 
       const historical = await lula.app.inject({
         method: 'POST', url: '/api/v1/attendances', headers: { cookie: lula.cookie },
@@ -766,7 +787,7 @@ describe('atenciones', () => {
       expect(historical.statusCode).toBe(201);
       createdIds.push(historical.json().attendance.id);
       expect(historical.json().attendance).toMatchObject({
-        baseAmountCents: 2200000, discountCents: 200000, finalAmountCents: 2000000, commissionCents: 1400000, amountToNaniCents: 600000
+        baseAmountCents: 2450000, discountCents: 250000, finalAmountCents: 2200000, commissionCents: 1540000, amountToNaniCents: 660000
       });
 
       const cash = await lula.app.inject({
@@ -827,7 +848,7 @@ describe('atenciones', () => {
 
       const still = await lula.app.inject({ method: 'GET', url: `/api/v1/attendances/${historical.json().attendance.id}`, headers: { cookie: lula.cookie } });
       expect(still.json().attendance).toMatchObject({
-        clientName: 'Histórica seña', baseAmountCents: 2200000, discountCents: 200000, finalAmountCents: 2000000
+        clientName: 'Histórica seña', baseAmountCents: 2450000, discountCents: 250000, finalAmountCents: 2200000
       });
 
       for (const amountCents of [undefined, 0, -100]) {
@@ -887,7 +908,7 @@ describe('atenciones', () => {
       expect(toSena.statusCode).toBe(400);
       expect(toSena.json().error.fields.amountCents).toMatch(/mayor a cero/i);
       const otherAfter = await lula.app.inject({ method: 'GET', url: `/api/v1/attendances/${other.json().attendance.id}`, headers: { cookie: lula.cookie } });
-      expect(otherAfter.json().attendance).toMatchObject({ clientName: 'Perfilado intacto', serviceId: 'perfilado-cejas', finalAmountCents: 2_000_000 });
+      expect(otherAfter.json().attendance).toMatchObject({ clientName: 'Perfilado intacto', serviceId: 'perfilado-cejas', finalAmountCents: 2_200_000 });
 
       const fromSena = await lula.app.inject({
         method: 'POST', url: '/api/v1/attendances', headers: { cookie: lula.cookie },
@@ -901,7 +922,7 @@ describe('atenciones', () => {
       });
       expect(switched.statusCode).toBe(200);
       expect(switched.json().attendance).toMatchObject({
-        serviceId: 'perfilado-cejas', baseAmountCents: 2_200_000, discountCents: 200_000, finalAmountCents: 2_000_000, commissionCents: 1_400_000, amountToNaniCents: 600_000
+        serviceId: 'perfilado-cejas', baseAmountCents: 2_450_000, discountCents: 250_000, finalAmountCents: 2_200_000, commissionCents: 1_540_000, amountToNaniCents: 660_000
       });
 
       for (const status of ['cancelled', 'absent'] as const) {
@@ -935,8 +956,8 @@ describe('atenciones', () => {
       expect(calculateAttendanceAmounts('nani', { id: 'sena', name: 'Seña', baseAmountCents: 0 }, 'transfer', 'performed', amount)).toMatchObject({
         discountCents: 0, finalAmountCents: amount, commissionCents: amount, amountToNaniCents: 0
       });
-      expect(calculateAttendanceAmounts('lula', { id: 'perfilado-cejas', name: 'Perfilado', baseAmountCents: 2200000 }, 'cash', 'performed', 999)).toMatchObject({
-        baseAmountCents: 2200000, discountCents: 200000, finalAmountCents: 2000000
+      expect(calculateAttendanceAmounts('lula', { id: 'perfilado-cejas', name: 'Perfilado', baseAmountCents: 2450000 }, 'cash', 'performed', 999)).toMatchObject({
+        baseAmountCents: 2450000, discountCents: 250000, finalAmountCents: 2200000
       });
     } finally {
       if (createdIds.length) await prisma.attendance.deleteMany({ where: { id: { in: createdIds } } });
