@@ -1198,16 +1198,18 @@ export function buildApp(): FastifyInstance {
     const monthlyClosure = from.slice(0, 7) === to.slice(0, 7)
       ? await prisma.monthlyClosure.findUnique({ where: { month: from.slice(0, 7) } })
       : null;
-    const employees = new Map<string, { employeeId: string; employeeName: string; attentions: number; performed: number; totalCents: number; commissionCents: number; amountToNaniCents: number }>();
+    const employees = new Map<string, { employeeId: string; employeeName: string; attentions: number; performed: number; totalCents: number; commissionCents: number; amountToNaniCents: number; cashCents: number; transferCents: number }>();
     const services = new Map<string, { serviceId: string; serviceName: string; attentions: number; totalCents: number }>();
     for (const attendance of dailyAttendances) {
-      const employee = employees.get(attendance.employeeId) ?? { employeeId: attendance.employeeId, employeeName: attendance.employee.displayName, attentions: 0, performed: 0, totalCents: 0, commissionCents: 0, amountToNaniCents: 0 };
+      const employee = employees.get(attendance.employeeId) ?? { employeeId: attendance.employeeId, employeeName: attendance.employee.displayName, attentions: 0, performed: 0, totalCents: 0, commissionCents: 0, amountToNaniCents: 0, cashCents: 0, transferCents: 0 };
       employee.attentions += 1;
       if (attendance.status === 'performed') {
         employee.performed += 1;
         employee.totalCents += attendance.finalAmountCents;
         employee.commissionCents += attendance.commissionCents;
         employee.amountToNaniCents += attendance.amountToNaniCents;
+        if (attendance.paymentMethod === 'cash') employee.cashCents += attendance.finalAmountCents;
+        else employee.transferCents += attendance.finalAmountCents;
       }
       employees.set(attendance.employeeId, employee);
       if (attendance.status === 'performed') {
