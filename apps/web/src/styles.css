@@ -102,3 +102,18 @@ body:has(.employee-menu) .summary-totals span:nth-child(3),body:has(.employee-me
   .catalog-card{align-items:flex-start;flex-wrap:wrap}
   .catalog-card>div:first-child{min-width:0;flex:1 1 180px}
 }
+.sell-products-check{display:flex;align-items:center;gap:8px;margin:8px 0 4px;font-weight:600}
+.sell-products-check input{width:18px;height:18px;flex:0 0 auto}
+.welcome .product-search-picker{margin:8px 0 12px}
+.attendance-products{grid-column:1 / -1;display:grid;gap:6px;margin-top:4px;padding-top:8px;border-top:1px solid #f1f1f1}
+.attendance-product-line{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-size:13px}
+.attendance-product-line span:first-child{color:#6b6b6b}
+.attendance-product-line strong{color:#1f1f1f;font-size:14px}
+.attendance-product-actions{display:flex;gap:6px}
+.attendance-product-actions button{min-height:30px;padding:0 8px;font-size:11px}
+.product-sale-standalone{border-left-color:#d6323a}
+.summary-client .summary-attendance:has(+ .summary-product-line){border-bottom:0}
+.summary-product-line{display:flex;justify-content:space-between;gap:12px;padding:0 0 8px 16px;font-size:12px;color:#6b6b6b}
+.summary-product-line:last-child{border-bottom:1px solid #f1f1f1}
+.summary-product-line span:last-child{color:#1f1f1f;font-weight:700;text-align:right}
+.summary-product-card{border-bottom:1px solid #f1f1f1}

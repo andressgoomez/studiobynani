@@ -48,6 +48,7 @@ async function main() {
   await prisma.dailyClosure.deleteMany();
   await prisma.monthlyClosure.deleteMany();
   await prisma.expense.deleteMany();
+  await prisma.productSale.updateMany({ data: { attendanceId: null } });
   await prisma.attendance.deleteMany();
 
   let clientIndex = 0;

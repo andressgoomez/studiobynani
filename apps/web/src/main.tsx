@@ -3,6 +3,8 @@ import { createRoot } from 'react-dom/client';
 import type { Attendance, ManagedEmployee, PublicUser, Service } from '@studiobynani/contracts';
 import './styles.css';
 import { pesosToCents } from './pesos.js';
+import { newCounterRequest } from './attendance-save.js';
+import { salesForAttendance, unlinkedSales } from './sale-link.js';
 
 const API = '/api/v1';
 type Quote = Pick<Attendance, 'serviceId' | 'serviceName' | 'baseAmountCents' | 'discountCents' | 'finalAmountCents' | 'commissionCents' | 'amountToNaniCents'>;
@@ -12,13 +14,13 @@ type DailySummary = {
   totals: { attentions: number; performed: number; totalCents: number; amountToNaniCents: number; productSales: number; productQuantity: number; productTotalCents: number; productAmountToNaniCents: number; commonBoxCents: number };
   remittances: Array<{ employeeId: string; amountCents: number; sentAt: string | null; receivedAt: string | null }>;
   attendances: Array<{ id: string; employeeId: string; employeeName: string; clientName: string; serviceName: string; status: Attendance['status']; paymentMethod: Attendance['paymentMethod']; finalAmountCents: number; amountToNaniCents: number; createdAt: string }>;
-  productSales: Array<{ id: string; sellerName: string; clientName: string; totalCents: number; amountToNaniCents: number; commonBoxCents: number; createdAt: string; items: string[] }>;
+  productSales: Array<{ id: string; sellerId: string; attendanceId: string | null; paymentMethod: 'cash' | 'transfer'; sellerName: string; clientName: string; totalCents: number; amountToNaniCents: number; commonBoxCents: number; createdAt: string; items: string[] }>;
 };
 type AttendanceDraft = { clientName: string; serviceIds: string[]; paymentMethod: Attendance['paymentMethod']; status: Attendance['status']; amount: string };
 type DailyClosure = { businessDate: string; confirmedAt: string; reopenedAt: string | null };
 type Expense = { id: string; expenseDate: string; category: string; description: string; amountCents: number; createdAt: string; updatedAt: string };
 type Product = { id: string; name: string; category: string; supplierType: 'once' | 'local'; supplierName: string; currentCostCents: number; salePriceCents: number; lowStockThreshold: number; active: boolean; stock: number };
-type ProductSale = { id: string; clientName: string; paymentMethod: 'cash' | 'transfer'; totalCents: number; amountToNaniCents: number; commonBoxCents: number; status?: 'completed' | 'cancelled'; sellerName: string; createdAt: string; items: Array<{ productId: string; productName: string; quantity: number; lineTotalCents: number }> };
+type ProductSale = { id: string; sellerId?: string; attendanceId?: string | null; clientName: string; paymentMethod: 'cash' | 'transfer'; totalCents: number; amountToNaniCents: number; commonBoxCents: number; status?: 'completed' | 'cancelled'; sellerName: string; createdAt: string; items: Array<{ productId: string; productName: string; quantity: number; lineTotalCents: number }> };
 type PendingRemittance = { date: string; employeeId: string; employeeName: string; amountCents: number; alreadySent: number; remainingCents: number; sentAt: string | null };
 type MonthRemittance = { date: string; employeeId: string; employeeName: string; amountCents: number; sentAmountCents: number; sentAt: string | null; receivedAt: string | null; status: 'pendiente' | 'enviado' | 'recibido' };
 type Report = {
@@ -42,6 +44,27 @@ function toggleServiceIds(current: string[], serviceId: string, checked: boolean
   if (!checked) return current.filter((id) => id !== serviceId);
   if (serviceId === 'sena') return ['sena'];
   return [...new Set([...current.filter((id) => id !== 'sena'), serviceId])];
+}
+
+function selectedProductItems(products: Product[], quantities: Record<string, number>) {
+  const active = new Map(products.filter((product) => product.active && product.stock > 0).map((product) => [product.id, product]));
+  return Object.entries(quantities)
+    .filter(([productId, quantity]) => quantity > 0 && active.has(productId))
+    .map(([productId, quantity]) => ({ productId, quantity: Math.min(quantity, active.get(productId)!.stock) }));
+}
+
+function paymentLabel(method: 'cash' | 'transfer') {
+  return method === 'cash' ? 'Efectivo' : 'Transferencia';
+}
+
+function apiErrorMessage(data: { error?: { message?: string; fields?: Record<string, string> } }, fallback: string) {
+  const fieldMessage = Object.values(data.error?.fields ?? {}).find((message) => message);
+  return fieldMessage || data.error?.message || fallback;
+}
+
+function recordIsEditable(createdAt: string, now: number, dailyClosure: DailyClosure | null) {
+  const dayClosed = Boolean(dailyClosure && !dailyClosure.reopenedAt && businessDate(createdAt) === dailyClosure.businessDate);
+  return !dayClosed && now < new Date(createdAt).getTime() + 24 * 60 * 60 * 1000;
 }
 
 function attendancePayload(values: AttendanceDraft) {
@@ -303,8 +326,15 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
   const [productQuantities, setProductQuantities] = useState<Record<string, number>>({});
   const [productSaving, setProductSaving] = useState(false);
   const [productError, setProductError] = useState('');
-  const [productTab, setProductTab] = useState<'sales' | 'catalog'>('sales');
-  const [productSearch, setProductSearch] = useState('');
+  const [sellProducts, setSellProducts] = useState(false);
+  const [attendanceProductPayment, setAttendanceProductPayment] = useState<'cash' | 'transfer'>('transfer');
+  const [attendanceProductQuantities, setAttendanceProductQuantities] = useState<Record<string, number>>({});
+  const [attendanceProductSearch, setAttendanceProductSearch] = useState('');
+  const [addingProductsAttendance, setAddingProductsAttendance] = useState<Attendance | null>(null);
+  const [addProductPayment, setAddProductPayment] = useState<'cash' | 'transfer'>('transfer');
+  const [addProductQuantities, setAddProductQuantities] = useState<Record<string, number>>({});
+  const [addProductSearch, setAddProductSearch] = useState('');
+  const [addProductError, setAddProductError] = useState('');
   const [editingProductSaleId, setEditingProductSaleId] = useState<string | null>(null);
   const [saleToEdit, setSaleToEdit] = useState<ProductSale | null>(null);
   const [newProductName, setNewProductName] = useState('');
@@ -567,6 +597,26 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
     }
   }
 
+  async function refreshSalesAndStock() {
+    const [salesResponse, productsResponse, summaryResponse] = await Promise.all([
+      fetch(`${API}/product-sales/recent?date=${encodeURIComponent(selectedDate)}`, { credentials: 'include' }),
+      fetch(`${API}/products`, { credentials: 'include' }),
+      fetch(`${API}/admin/daily-summary?date=${encodeURIComponent(selectedDate)}`, { credentials: 'include' })
+    ]);
+    if (salesResponse.ok) setProductSales((await salesResponse.json()).sales ?? []);
+    if (productsResponse.ok) setProducts((await productsResponse.json()).products ?? []);
+    if (summaryResponse.ok) setDailySummary(await summaryResponse.json());
+    if (!salesResponse.ok || !productsResponse.ok || !summaryResponse.ok) throw new Error('LIST_STALE');
+  }
+
+  async function refreshSavedLists() {
+    try {
+      await refreshSalesAndStock();
+    } catch {
+      setProductError('Se guardó, pero el listado no se actualizó.');
+    }
+  }
+
   async function saveProductSale(event: React.FormEvent) {
     event.preventDefault();
     const activeIds = new Set(products.filter((product) => product.active).map((product) => product.id));
@@ -579,15 +629,10 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
         body: JSON.stringify({ clientName: productClientName, paymentMethod: productPaymentMethod, items })
       });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error?.message ?? 'No se pudo guardar la venta.');
-      const salesResponse = await fetch(`${API}/product-sales/recent?date=${encodeURIComponent(selectedDate)}`, { credentials: 'include' });
-      if (salesResponse.ok) setProductSales((await salesResponse.json()).sales ?? []);
+      if (!response.ok) throw new Error(apiErrorMessage(data, 'No se pudo guardar la venta.'));
       setProductClientName(''); setProductQuantities({}); setEditingProductSaleId(null); setSaleToEdit(null);
       showSuccess(editingProductSaleId ? 'Venta actualizada correctamente.' : 'Venta registrada correctamente.');
-      const refreshed = await fetch(`${API}/products`, { credentials: 'include' });
-      if (refreshed.ok) setProducts((await refreshed.json()).products ?? []);
-      const summaryResponse = await fetch(`${API}/admin/daily-summary?date=${encodeURIComponent(selectedDate)}`, { credentials: 'include' });
-      if (summaryResponse.ok) setDailySummary(await summaryResponse.json());
+      await refreshSavedLists();
     } catch (failure) {
       setProductError(failure instanceof Error ? failure.message : 'No se pudo guardar la venta.');
     } finally {
@@ -601,13 +646,8 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
     try {
       const response = await fetch(`${API}/product-sales/${encodeURIComponent(saleToCancel.id)}/cancel`, { method: 'POST', credentials: 'include' });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error?.message ?? 'No se pudo cancelar la venta.');
-      const salesResponse = await fetch(`${API}/product-sales/recent?date=${encodeURIComponent(selectedDate)}`, { credentials: 'include' });
-      if (salesResponse.ok) setProductSales((await salesResponse.json()).sales ?? []);
-      const productsResponse = await fetch(`${API}/products`, { credentials: 'include' });
-      if (productsResponse.ok) setProducts((await productsResponse.json()).products ?? []);
-      const summaryResponse = await fetch(`${API}/admin/daily-summary?date=${encodeURIComponent(selectedDate)}`, { credentials: 'include' });
-      if (summaryResponse.ok) setDailySummary(await summaryResponse.json());
+      if (!response.ok) throw new Error(apiErrorMessage(data, 'No se pudo cancelar la venta.'));
+      await refreshSavedLists();
       setSaleToCancel(null);
       showSuccess('Venta cancelada correctamente.');
     } catch (failure) {
@@ -1021,37 +1061,111 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
     return () => controller.abort();
   }, [selectedServiceIds, paymentMethod, status, senaAmount]);
 
+  function clearNewAttendanceForm() {
+    setClientName(''); setSelectedServiceIds([]); setPaymentMethod('transfer'); setStatus('performed'); setSenaAmount(''); setEditingId(null);
+    setSellProducts(false); setAttendanceProductQuantities({}); setAttendanceProductSearch(''); setAttendanceProductPayment('transfer');
+  }
+
   async function saveAttendance(event: React.FormEvent, draft?: AttendanceDraft) {
     const values = draft ?? { clientName, serviceIds: selectedServiceIds, paymentMethod, status, amount: senaAmount };
     const attendanceId = editingId ?? attendanceToEdit?.id;
+    const wantsProducts = !attendanceId && sellProducts && (values.serviceIds.length === 0 || isSenaSelection(values.serviceIds) || values.status === 'performed');
+    const productItems = wantsProducts ? selectedProductItems(products, attendanceProductQuantities) : [];
+    const includeProducts = productItems.length > 0 && values.serviceIds.length > 0;
     event.preventDefault(); setSaving(true); setError(''); setFieldErrors({});
-    if (dailyClosure && !dailyClosure.reopenedAt && selectedDate === todayInArgentina()) {
+    if (!attendanceId && dailyClosure && !dailyClosure.reopenedAt && selectedDate === todayInArgentina()) {
       setSaving(false);
       return setError('El día ya fue cerrado por NANI. No se pueden registrar nuevas atenciones.');
     }
     try {
+      if (wantsProducts && productItems.length === 0) return setError('Elegí al menos un producto.');
+      if (!attendanceId) {
+        if (values.serviceIds.length === 0 && (!values.clientName.trim() || productItems.length === 0)) {
+          setSaving(false);
+          return setError('Ingresá la clienta y elegí al menos un producto.');
+        }
+        const request = newCounterRequest({
+          attendance: attendancePayload(values),
+          productPaymentMethod: attendanceProductPayment,
+          productItems: values.serviceIds.length === 0 || includeProducts ? productItems : []
+        });
+        const response = await fetch(request.url, {
+          method: 'POST', credentials: 'include', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(request.body)
+        });
+        const data = await response.json();
+        const productOnly = request.url === '/api/v1/product-sales';
+        if (!response.ok) {
+          if (!productOnly) setFieldErrors(data.error?.fields ?? {});
+          return setError(apiErrorMessage(data, productOnly ? 'No se pudo guardar la venta.' : 'No se pudo guardar la atención.'));
+        }
+        if (!productOnly) setAttendances((current) => [data.attendance, ...current]);
+        clearNewAttendanceForm();
+        showSuccess(productOnly ? 'Venta registrada correctamente.' : 'productSale' in request.body ? 'Atención y venta registradas correctamente.' : 'Atención registrada correctamente.');
+        await refreshSavedLists();
+        return;
+      }
       const response = await fetch(`${API}/attendances${attendanceId ? `/${attendanceId}` : ''}`, {
         method: attendanceId ? 'PATCH' : 'POST', credentials: 'include', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(attendancePayload(values))
+        body: JSON.stringify({
+          ...attendancePayload(values),
+          ...(includeProducts ? { productSale: { paymentMethod: attendanceProductPayment, items: productItems } } : {})
+        })
       });
       const data = await response.json();
       if (!response.ok) {
         setFieldErrors(data.error?.fields ?? {});
-        return setError(data.error?.message ?? 'No se pudo guardar la atención.');
+        return setError(apiErrorMessage(data, 'No se pudo guardar la atención.'));
       }
       setAttendances((current) => attendanceId
         ? current.map((attendance) => attendance.id === attendanceId ? data.attendance : attendance)
         : [data.attendance, ...current]);
-      fetch(`${API}/admin/daily-summary?date=${encodeURIComponent(selectedDate)}`, { credentials: 'include' })
-        .then((summaryResponse) => summaryResponse.ok ? summaryResponse.json() : null)
-        .then((summaryData) => summaryData && setDailySummary(summaryData))
-        .catch(() => undefined);
-      setClientName(''); setSelectedServiceIds([]); setPaymentMethod('transfer'); setStatus('performed'); setSenaAmount(''); setEditingId(null);
-      setAttendanceToEdit(null);
-      setAttendanceEditDraft({ clientName: '', serviceIds: [], paymentMethod: 'transfer', status: 'performed', amount: '' });
-      showSuccess(attendanceId ? 'Atención actualizada correctamente.' : 'Atención registrada correctamente.');
+      if (!attendanceId) clearNewAttendanceForm();
+      else {
+        setEditingId(null);
+        setAttendanceToEdit(null);
+        setAttendanceEditDraft({ clientName: '', serviceIds: [], paymentMethod: 'transfer', status: 'performed', amount: '' });
+      }
+      showSuccess(attendanceId ? 'Atención actualizada correctamente.' : includeProducts ? 'Atención y venta registradas correctamente.' : 'Atención registrada correctamente.');
+      await refreshSavedLists();
     } catch { setError('No se pudo conectar con la aplicación.'); }
     finally { setSaving(false); }
+  }
+
+  function startAddingProducts(attendance: Attendance) {
+    setAddingProductsAttendance(attendance);
+    setAddProductPayment('transfer');
+    setAddProductQuantities({});
+    setAddProductSearch('');
+    setAddProductError('');
+  }
+
+  async function saveAddedProducts(event: React.FormEvent) {
+    event.preventDefault();
+    if (!addingProductsAttendance) return;
+    const items = selectedProductItems(products, addProductQuantities);
+    if (items.length === 0) return setAddProductError('Elegí al menos un producto.');
+    setProductSaving(true); setAddProductError('');
+    try {
+      const response = await fetch(`${API}/product-sales`, {
+        method: 'POST', credentials: 'include', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          attendanceId: addingProductsAttendance.id,
+          clientName: addingProductsAttendance.clientName,
+          paymentMethod: addProductPayment,
+          items
+        })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(apiErrorMessage(data, 'No se pudo guardar la venta.'));
+      setAddingProductsAttendance(null);
+      showSuccess('Venta registrada correctamente.');
+      await refreshSavedLists();
+    } catch (failure) {
+      setAddProductError(failure instanceof Error ? failure.message : 'No se pudo guardar la venta.');
+    } finally {
+      setProductSaving(false);
+    }
   }
 
   function editAttendance(attendance: Attendance) {
@@ -1097,7 +1211,18 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
   const ownCash = ownDay?.cashCents ?? 0;
   const ownTransfer = ownDay?.transferCents ?? 0;
   const ownAttendances = (dailySummary?.attendances ?? []).filter((attendance) => attendance.employeeId === viewedEmployeeId);
+  const viewedProductSales = (dailySummary?.productSales ?? []).filter((sale) => sale.sellerId === viewedEmployeeId);
+  const looseViewedProductSales = unlinkedSales(ownAttendances.map((attendance) => attendance.id), viewedProductSales);
+  const clientDetailCount = ownAttendances.length + looseViewedProductSales.length;
   const viewedOwedAttentions = (ownDay?.amountToNaniCents ?? 0) - (ownDay?.productAmountToNaniCents ?? 0);
+  const hasServices = selectedServiceIds.length > 0;
+  const productSaleAllowed = !hasServices || isSenaSelection(selectedServiceIds) || status === 'performed';
+  const sellingProducts = sellProducts && productSaleAllowed;
+  const attendanceProductItems = selectedProductItems(products, attendanceProductQuantities);
+  const canSaveAttendance = hasServices
+    ? Boolean(quote) && !quoteLoading && (!sellingProducts || attendanceProductItems.length > 0)
+    : sellingProducts && attendanceProductItems.length > 0 && clientName.trim().length > 0;
+  const ownProductSales = productSales.filter((sale) => sale.sellerId === user.id);
   function viewEmployeeDay(employeeId: string, scroll = false) {
     setSummaryEmployeeId(employeeId);
     setSummaryDetailOpen(employeeId !== user.id);
@@ -1107,7 +1232,7 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
   return <main className="home-shell"><header><div className="home-brand"><img src="/studio-by-nani-logo.png" alt="StudioByNani" /><div><p className="eyebrow">STUDIOBYNANI</p><h1>Hola, {user.displayName}</h1></div></div><button className="secondary" onClick={onLogout}>Cerrar sesión</button></header>
     <nav className={`menu-tabs ${isAdmin ? 'admin-menu' : 'employee-menu'}`} aria-label="Menú principal">
       <button className={adminTab === 'attendance' ? 'tab-active' : 'secondary'} onClick={() => setAdminTab('attendance')}>Atenciones</button>
-      <button className={adminTab === 'products' ? 'tab-active' : 'secondary'} onClick={() => setAdminTab('products')}>Productos</button>
+      {isAdmin && <button className={adminTab === 'products' ? 'tab-active' : 'secondary'} onClick={() => setAdminTab('products')}>Productos</button>}
       <button className={adminTab === 'remittances' ? 'tab-active' : 'secondary'} onClick={() => setAdminTab('remittances')}>Entregas</button>
       {isAdmin && <><button className={adminTab === 'catalog' ? 'tab-active' : 'secondary'} onClick={() => setAdminTab('catalog')}>Servicios</button>
       <button className={adminTab === 'employees' ? 'tab-active' : 'secondary'} onClick={() => setAdminTab('employees')}>Equipo</button></>}
@@ -1119,13 +1244,14 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
     {(adminTab === 'attendance' || (!isAdmin && adminTab === 'products')) && (isAdmin ? <DailyRemittanceOverview date={selectedDate} summary={dailySummary} saving={pendingRemittanceSaving} receiptSaving={receiptSaving} error={remittanceActionError} onMark={markPendingRemittance} onReceive={(date, employeeId) => setRemittanceReceipt(date, employeeId, 'receive')} onClear={(date, employeeId) => setRemittanceReceipt(date, employeeId, 'clear')} onView={(employeeId) => viewEmployeeDay(employeeId, true)} /> : <DailyRemittanceSelf summary={dailySummary} saving={remittanceSaving} onMark={markRemittance} />)}
     {isAdmin && adminTab === 'reports' && <MonthlyClosureControls report={report} saving={monthlyClosureSaving} onToggle={toggleMonthlyClosure} />}
     {(adminTab === 'attendance' || (!isAdmin && adminTab === 'products')) && (isAdmin ? <PendingRemittanceNotice pending={pendingRemittances} saving={pendingRemittanceSaving} onMark={markPendingRemittance} /> : <PendingOwnRemittanceNotice pending={pendingRemittances} saving={pendingRemittanceSaving} onMark={markPendingRemittance} />)}
-    <div className={`page-content ${adminTab === 'remittances' ? 'admin-page' : (!isAdmin || adminTab === 'attendance') ? 'attendance-page' : 'admin-page'}`}><>{adminTab === 'attendance' && <section className="day-summary" aria-labelledby="daily-summary-title"><div className="summary-heading"><div><h2 id="daily-summary-title">{viewingSelf ? 'Mi resumen del día' : `Día de ${viewedPerson?.employeeName ?? ''}`}</h2><p className="muted">{viewingSelf ? 'Tus atenciones y tu facturación del día seleccionado.' : `Atenciones y facturación de ${viewedPerson?.employeeName ?? 'la empleada'} el día seleccionado.`}</p></div><div className="date-filter global-date-filter">{isAdmin && <><label htmlFor="summary-employee">Empleada</label><select id="summary-employee" value={viewedEmployeeId} onChange={(event) => viewEmployeeDay(event.target.value)}>{summaryPeople.length === 0 ? <option value={user.id}>{user.displayName}</option> : summaryPeople.map((person) => <option key={person.employeeId} value={person.employeeId}>{person.employeeName}</option>)}</select></>}<label htmlFor="summary-date">Fecha</label><input id="summary-date" type="date" value={selectedDate} onChange={(event) => setSelectedDate(event.target.value)} /><button type="button" className="secondary" onClick={() => setSelectedDate(todayInArgentina())}>Hoy</button>{summaryLoading && <span className="summary-loading">Cargando…</span>}</div></div>{summaryError ? <p className="error" role="alert">{summaryError}</p> : dailySummary && <><div className="summary-totals"><span><strong>{ownPerformed}</strong> realizadas</span><span><strong>{formatAmount(ownBilled)}</strong> atenciones facturadas</span>{!isAdmin && <span><strong>{formatAmount(ownAttendanceKept)}</strong> me queda · atenciones</span>}{(ownProductQuantity > 0 || ownProductBilled > 0) && <><span><strong>{ownProductQuantity}</strong> productos vendidos</span><span><strong>{formatAmount(ownProductBilled)}</strong> productos facturados</span>{!isAdmin && <span><strong>{formatAmount(ownProductKept)}</strong> me queda · productos</span>}</>}{ownCommonBox > 0 && <span><strong>{formatAmount(ownCommonBox)}</strong> caja común</span>}{!isAdmin && <span><strong>{formatAmount(ownAttendanceKept + ownProductKept)}</strong> mi total del día</span>}</div><div className="summary-payments" aria-label="Plata del día por medio de pago"><span><strong>{formatAmount(ownCash)}</strong> efectivo</span><span><strong>{formatAmount(ownTransfer)}</strong> transferencia</span><span><strong>{formatAmount(ownCash + ownTransfer)}</strong> total</span></div><details className="summary-attendances" open={summaryDetailOpen} onToggle={(event) => setSummaryDetailOpen(event.currentTarget.open)}><summary>{viewingSelf ? `Ver detalle de clientas (${ownAttendances.length})` : `Atenciones de ${viewedPerson?.employeeName ?? ''} (${ownAttendances.length}) · para NANI ${formatAmount(viewedOwedAttentions)}`}</summary>{ownAttendances.map((attendance) => <div className="summary-attendance" key={attendance.id}><div><strong>{attendance.clientName}</strong><span>{attendance.serviceName}</span></div><div><b>{attendance.status === 'performed' ? formatAmount(attendance.finalAmountCents) : 'Sin cargo'}</b><span>{formatDisplayTime(attendance.createdAt)} · {attendance.paymentMethod === 'cash' ? 'Efectivo' : 'Transferencia'}{!viewingSelf && attendance.status === 'performed' ? ` · para NANI ${formatAmount(attendance.amountToNaniCents)}` : ''}</span></div></div>)}</details></>}{isAdmin && <DailyClosureControls closure={dailyClosure} saving={closureSaving} error={closureError} onConfirm={confirmDailyClosure} onReopen={reopenDailyClosure} />}</section>}{adminTab !== 'remittances' && (!isAdmin || adminTab === 'attendance') && <><section className="welcome"><h2>{editingId ? 'Editar atención' : isAdmin ? 'Nueva atención de NANI' : 'Nueva atención'}</h2><form onSubmit={saveAttendance} noValidate>
+    <div className={`page-content ${adminTab === 'remittances' ? 'admin-page' : (!isAdmin || adminTab === 'attendance') ? 'attendance-page' : 'admin-page'}`}><>{adminTab === 'attendance' && <section className="day-summary" aria-labelledby="daily-summary-title"><div className="summary-heading"><div><h2 id="daily-summary-title">{viewingSelf ? 'Mi resumen del día' : `Día de ${viewedPerson?.employeeName ?? ''}`}</h2><p className="muted">{viewingSelf ? 'Tus atenciones y tu facturación del día seleccionado.' : `Atenciones y facturación de ${viewedPerson?.employeeName ?? 'la empleada'} el día seleccionado.`}</p></div><div className="date-filter global-date-filter">{isAdmin && <><label htmlFor="summary-employee">Empleada</label><select id="summary-employee" value={viewedEmployeeId} onChange={(event) => viewEmployeeDay(event.target.value)}>{summaryPeople.length === 0 ? <option value={user.id}>{user.displayName}</option> : summaryPeople.map((person) => <option key={person.employeeId} value={person.employeeId}>{person.employeeName}</option>)}</select></>}<label htmlFor="summary-date">Fecha</label><input id="summary-date" type="date" value={selectedDate} onChange={(event) => setSelectedDate(event.target.value)} /><button type="button" className="secondary" onClick={() => setSelectedDate(todayInArgentina())}>Hoy</button>{summaryLoading && <span className="summary-loading">Cargando…</span>}</div></div>{summaryError ? <p className="error" role="alert">{summaryError}</p> : dailySummary && <><div className="summary-totals"><span><strong>{ownPerformed}</strong> realizadas</span><span><strong>{formatAmount(ownBilled)}</strong> atenciones facturadas</span>{!isAdmin && <span><strong>{formatAmount(ownAttendanceKept)}</strong> me queda · atenciones</span>}{(ownProductQuantity > 0 || ownProductBilled > 0) && <><span><strong>{ownProductQuantity}</strong> productos vendidos</span><span><strong>{formatAmount(ownProductBilled)}</strong> productos facturados</span>{!isAdmin && <span><strong>{formatAmount(ownProductKept)}</strong> me queda · productos</span>}</>}{ownCommonBox > 0 && <span><strong>{formatAmount(ownCommonBox)}</strong> caja común</span>}{!isAdmin && <span><strong>{formatAmount(ownAttendanceKept + ownProductKept)}</strong> mi total del día</span>}</div><div className="summary-payments" aria-label="Plata del día por medio de pago"><span><strong>{formatAmount(ownCash)}</strong> efectivo</span><span><strong>{formatAmount(ownTransfer)}</strong> transferencia</span><span><strong>{formatAmount(ownCash + ownTransfer)}</strong> total</span></div><details className="summary-attendances" open={summaryDetailOpen} onToggle={(event) => setSummaryDetailOpen(event.currentTarget.open)}><summary>{viewingSelf ? `Ver detalle de clientas (${clientDetailCount})` : `Ver detalle de clientas de ${viewedPerson?.employeeName ?? ''} (${clientDetailCount}) · para NANI ${formatAmount(viewedOwedAttentions)}`}</summary><SummaryClientRows attendances={ownAttendances} sales={viewedProductSales} viewingSelf={viewingSelf} /></details></>}{isAdmin && <DailyClosureControls closure={dailyClosure} saving={closureSaving} error={closureError} onConfirm={confirmDailyClosure} onReopen={reopenDailyClosure} />}</section>}{adminTab !== 'remittances' && (!isAdmin || adminTab === 'attendance') && <><section className="welcome"><h2>{editingId ? 'Editar atención' : isAdmin ? 'Nueva atención de NANI' : 'Nueva atención'}</h2><form onSubmit={saveAttendance} noValidate>
         <label htmlFor="client-name">Clienta</label><input id="client-name" value={clientName} onChange={(event) => setClientName(event.target.value)} placeholder="Nombre completo" required aria-describedby={fieldErrors.clientName ? 'client-name-error' : undefined} aria-invalid={Boolean(fieldErrors.clientName)} />{fieldErrors.clientName && <p id="client-name-error" className="error" role="alert">{fieldErrors.clientName}</p>}
         <label>Servicios</label><details ref={servicePickerRef} className={`service-picker ${fieldErrors.serviceIds ? 'picker-invalid' : ''}`}><summary>{selectedServiceIds.length === 0 ? 'Seleccioná uno o varios servicios' : `${selectedServiceIds.length} servicio${selectedServiceIds.length === 1 ? '' : 's'} seleccionado${selectedServiceIds.length === 1 ? '' : 's'}`}</summary><div className="service-picker-options">{services.map((service) => <label key={service.id}><input type="checkbox" checked={selectedServiceIds.includes(service.id)} onChange={(event) => setSelectedServiceIds(toggleServiceIds(selectedServiceIds, service.id, event.target.checked))} /><span>{service.name}{service.id !== 'sena' && <small>{formatAmount(service.baseAmountCents)}</small>}</span></label>)}</div></details>{selectedServiceIds.length > 0 && <div className="selected-services">{selectedServiceIds.map((id) => services.find((service) => service.id === id)).filter((service): service is Service => Boolean(service)).map((service) => <span key={service.id}>{service.name}<button type="button" aria-label={`Quitar ${service.name}`} onClick={() => setSelectedServiceIds((current) => current.filter((selectedId) => selectedId !== service.id))}>×</button></span>)}</div>}{fieldErrors.serviceIds && <p id="service-error" className="error" role="alert">{fieldErrors.serviceIds}</p>}
-        <label htmlFor="payment">Medio de pago</label><select id="payment" value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value as 'cash' | 'transfer')} aria-describedby={fieldErrors.paymentMethod ? 'payment-error' : undefined} aria-invalid={Boolean(fieldErrors.paymentMethod)}><option value="transfer">Transferencia</option><option value="cash">Efectivo</option></select>
-        {fieldErrors.paymentMethod && <p id="payment-error" className="error" role="alert">{fieldErrors.paymentMethod}</p>}
-        {isSenaSelection(selectedServiceIds) ? <><label htmlFor="sena-amount">Valor (pesos)</label><input id="sena-amount" inputMode="decimal" value={senaAmount} onChange={(event) => setSenaAmount(event.target.value)} placeholder="0" aria-describedby={fieldErrors.amountCents ? 'sena-amount-error' : undefined} aria-invalid={Boolean(fieldErrors.amountCents)} />{fieldErrors.amountCents && <p id="sena-amount-error" className="error" role="alert">{fieldErrors.amountCents}</p>}</> : <><label htmlFor="status">Estado</label><select id="status" value={status} onChange={(event) => setStatus(event.target.value as Attendance['status'])} aria-describedby={fieldErrors.status ? 'status-error' : undefined} aria-invalid={Boolean(fieldErrors.status)}><option value="performed">Realizada</option><option value="cancelled">Cancelada</option><option value="absent">Ausente</option></select>{fieldErrors.status && <p id="status-error" className="error" role="alert">{fieldErrors.status}</p>}</>}
-        <section className="quote" aria-live="polite" aria-labelledby="quote-title">
+        {productSaleAllowed && <label className="sell-products-check"><input type="checkbox" checked={sellProducts} onChange={(event) => setSellProducts(event.target.checked)} />Llevó productos</label>}
+        {sellingProducts && <><label htmlFor="attendance-product-payment">{hasServices ? 'Medio de pago del producto' : 'Medio de pago'}</label><select id="attendance-product-payment" value={attendanceProductPayment} onChange={(event) => setAttendanceProductPayment(event.target.value as 'cash' | 'transfer')}><option value="transfer">Transferencia</option><option value="cash">Efectivo</option></select><ProductSearchPicker products={products} search={attendanceProductSearch} onSearch={setAttendanceProductSearch} quantities={attendanceProductQuantities} onQuantityChange={(productId, quantity) => setAttendanceProductQuantities((current) => ({ ...current, [productId]: quantity }))} searchId="attendance-product-search" /></>}
+        {hasServices && <><label htmlFor="payment">{sellingProducts ? 'Medio de pago del servicio' : 'Medio de pago'}</label><select id="payment" value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value as 'cash' | 'transfer')} aria-describedby={fieldErrors.paymentMethod ? 'payment-error' : undefined} aria-invalid={Boolean(fieldErrors.paymentMethod)}><option value="transfer">Transferencia</option><option value="cash">Efectivo</option></select>{fieldErrors.paymentMethod && <p id="payment-error" className="error" role="alert">{fieldErrors.paymentMethod}</p>}</>}
+        {hasServices && (isSenaSelection(selectedServiceIds) ? <><label htmlFor="sena-amount">Valor (pesos)</label><input id="sena-amount" inputMode="decimal" value={senaAmount} onChange={(event) => setSenaAmount(event.target.value)} placeholder="0" aria-describedby={fieldErrors.amountCents ? 'sena-amount-error' : undefined} aria-invalid={Boolean(fieldErrors.amountCents)} />{fieldErrors.amountCents && <p id="sena-amount-error" className="error" role="alert">{fieldErrors.amountCents}</p>}</> : <><label htmlFor="status">Estado</label><select id="status" value={status} onChange={(event) => setStatus(event.target.value as Attendance['status'])} aria-describedby={fieldErrors.status ? 'status-error' : undefined} aria-invalid={Boolean(fieldErrors.status)}><option value="performed">Realizada</option><option value="cancelled">Cancelada</option><option value="absent">Ausente</option></select>{fieldErrors.status && <p id="status-error" className="error" role="alert">{fieldErrors.status}</p>}</>)}
+        {hasServices && <section className="quote" aria-live="polite" aria-labelledby="quote-title">
           <h3 id="quote-title">Resumen</h3>
           {!serviceId ? <p className="muted">Elegí un servicio para ver el importe.</p> : isSenaSelection(selectedServiceIds) && pesosToCents(senaAmount) === undefined ? <p className="muted">Ingresá un valor mayor a cero.</p> : quoteLoading ? <p className="muted">Calculando…</p> : quoteError ? <p className="error">{quoteError}</p> : quote && <div className="quote-lines">
             <span>Precio base <strong>{formatAmount(quote.baseAmountCents)}</strong></span>
@@ -1134,15 +1260,10 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
             <span>Comisión <strong>{formatAmount(quote.commissionCents)}</strong></span>
             {user.id !== 'nani' && quote.amountToNaniCents > 0 && <span>Entregar a NANI <strong>{formatAmount(quote.amountToNaniCents)}</strong></span>}
           </div>}
-        </section>
-        {error && <p className="error" role="alert">{error}</p>}<div className="home-actions"><button disabled={saving || !quote} type="submit">{saving ? 'Guardando…' : editingId ? 'Guardar cambios' : 'Guardar atención'}</button>{editingId && <button className="secondary" type="button" onClick={() => { setEditingId(null); setClientName(''); setSelectedServiceIds([]); setStatus('performed'); setSenaAmount(''); setError(''); }}>Cancelar edición</button>}</div>
+        </section>}
+        {error && <p className="error" role="alert">{error}</p>}<div className="home-actions"><button disabled={saving || !canSaveAttendance} type="submit">{saving ? 'Guardando…' : editingId ? 'Guardar cambios' : hasServices ? 'Guardar atención' : 'Guardar venta'}</button>{editingId && <button className="secondary" type="button" onClick={() => { setEditingId(null); setClientName(''); setSelectedServiceIds([]); setStatus('performed'); setSenaAmount(''); setError(''); }}>Cancelar edición</button>}</div>
       </form></section>
-      <section className="recent" aria-labelledby="recent-title"><div className="section-heading"><h2 id="recent-title">Mis atenciones</h2></div>{recentLoading ? <p className="muted" role="status">Cargando tus atenciones…</p> : loadError ? <p className="error" role="alert">{loadError}</p> : attendances.length === 0 ? <p className="muted" role="status">Todavía no registraste atenciones.</p> : visibleAttendances.length === 0 ? <p className="muted" role="status">No hay atenciones para esta fecha.</p> : visibleAttendances.map((attendance) => {
-        const dayClosed = Boolean(dailyClosure && !dailyClosure.reopenedAt && businessDate(attendance.createdAt) === dailyClosure.businessDate);
-        const editable = !dayClosed && now < new Date(attendance.createdAt).getTime() + 24 * 60 * 60 * 1000;
-        const statusLabel = attendance.status === 'performed' ? 'Realizada' : attendance.status === 'cancelled' ? 'Cancelada' : 'Ausente';
-        return <article className={`attendance-card status-${attendance.status}`} key={attendance.id}><div className="attendance-summary"><strong>{attendance.clientName}</strong><span>{attendance.serviceName}</span><span className="status-label">Estado: <strong>{statusLabel}</strong></span></div><div className="attendance-financial">{attendance.status === 'performed' ? <><span>Base: {formatAmount(attendance.baseAmountCents)}</span><span className="attendance-amount">Total: {formatAmount(attendance.finalAmountCents)} · {attendance.paymentMethod === 'cash' ? 'Efectivo' : 'Transferencia'}</span>{user.id !== 'nani' && attendance.amountToNaniCents > 0 && <span className="attendance-nani">Entregar a NANI: {formatAmount(attendance.amountToNaniCents)}</span>}</> : <span className="attendance-amount">No es ingreso · importes $0</span>}</div><div className="attendance-meta"><time className="attendance-time" dateTime={attendance.createdAt}>{formatDisplayDateTime(attendance.createdAt)}</time>{!dayClosed && <span>{remainingWindow(attendance.createdAt)}</span>}{editable && <button className="attendance-edit" type="button" onClick={() => editAttendance(attendance)}>Editar atención</button>}</div></article>;
-      })}</section></>}
+      <MisAtenciones loading={recentLoading} loadError={loadError} productError={productError} attendances={attendances} visibleAttendances={visibleAttendances} sales={ownProductSales} now={now} dailyClosure={dailyClosure} userId={user.id} remainingLabel={remainingWindow} onEditAttendance={editAttendance} onEditSale={editProductSale} onCancelSale={setSaleToCancel} onAddProducts={startAddingProducts} /></>}
       {isAdmin && adminTab === 'catalog' && <section className="catalog" aria-labelledby="catalog-title">
         <h2 id="catalog-title">Catálogo de servicios</h2>
         <p className="muted">Los cambios aplican a nuevas atenciones. Las atenciones guardadas conservan sus importes.</p>
@@ -1254,15 +1375,10 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
         </article>)}</div>
       </section>}
       {adminTab === 'remittances' && <MonthRemittances isAdmin={isAdmin} month={remittanceMonth} rows={monthRemittances} error={monthRemittancesError || remittanceActionError} saving={pendingRemittanceSaving} receiptSaving={receiptSaving} onMonthChange={setRemittanceMonth} onMark={markPendingRemittance} onReceive={(date, employeeId) => setRemittanceReceipt(date, employeeId, 'receive')} onClear={(date, employeeId) => setRemittanceReceipt(date, employeeId, 'clear')} />}
-      {adminTab === 'products' && <section className={`catalog products-panel ${isAdmin ? 'admin-products-panel' : 'employee-products-panel'} product-${productTab}-mode`} aria-labelledby="products-title">
-        <div className="section-heading"><div><h2 id="products-title">Productos</h2><p className="muted">Registrá ventas y consultá el stock disponible.</p></div><nav className="product-subtabs" aria-label="Secciones de productos">
-          <button type="button" className={productTab === 'sales' ? 'tab-active' : 'secondary'} onClick={() => setProductTab('sales')}>Registrar venta</button>
-          {isAdmin && <button type="button" className={productTab === 'catalog' ? 'tab-active' : 'secondary'} onClick={() => setProductTab('catalog')}>Catálogo y reposiciones</button>}
-        </nav></div>
+      {isAdmin && adminTab === 'products' && <section className="catalog products-panel admin-products-panel product-catalog-mode" aria-labelledby="products-title">
+        <div className="section-heading"><div><h2 id="products-title">Productos</h2><p className="muted">Catálogo, stock y reposiciones.</p></div></div>
         {productError && <p className="error" role="alert">{productError}</p>}
-        {productTab === 'sales' && <ProductSearchPicker products={products} search={productSearch} onSearch={setProductSearch} quantities={productQuantities} onQuantityChange={(productId, quantity) => setProductQuantities((current) => ({ ...current, [productId]: quantity }))} />}
-        {productTab === 'sales' && <div className="product-recent-column"><div className="product-date-filter"><label htmlFor="product-date">Ventas del día</label><input id="product-date" type="date" value={selectedDate} onChange={(event) => setSelectedDate(event.target.value)} /><button type="button" className="secondary" onClick={() => setSelectedDate(todayInArgentina())}>Hoy</button></div><h3>Ventas recientes</h3><div className="catalog-list">{productSales.length === 0 ? <p className="muted">Todavía no hay ventas de productos.</p> : productSales.map((sale) => <article className={`catalog-card product-sale-card ${sale.status === 'cancelled' ? 'product-sale-cancelled' : ''}`} key={sale.id}><div className="product-sale-info"><strong>{sale.clientName}</strong><span>{sale.status === 'cancelled' ? 'Venta cancelada' : sale.items.map((item) => `${item.productName} ×${item.quantity}`).join(' · ')}</span><small>{sale.sellerName} · {formatDisplayDateTime(sale.createdAt)}</small></div><div className="product-sale-financial">{sale.status === 'cancelled' ? <strong className="product-sale-cancelled-label">Cancelada</strong> : <><strong className="product-sale-total">{formatAmount(sale.totalCents)}</strong>{sale.amountToNaniCents > 0 && <span className="product-sale-remittance">Entregar a NANI: {formatAmount(sale.amountToNaniCents)}</span>}{sale.commonBoxCents > 0 && <span className="product-sale-destination">Destino: caja común</span>}<div className="product-sale-actions"><button type="button" className="secondary" onClick={() => editProductSale(sale)}>Editar</button><button type="button" className="danger-button" onClick={() => setSaleToCancel(sale)}>Cancelar venta</button></div></>}</div></article>)}</div></div>}
-        {isAdmin && <div className="product-admin-tools">
+        <div className="product-admin-tools">
           <form onSubmit={createProduct} className="product-create-form" noValidate>
             <div><label htmlFor="new-product-name">Producto</label><input id="new-product-name" value={newProductName} onChange={(event) => setNewProductName(event.target.value)} placeholder="Ej. Crema facial" required /></div>
             <div><label htmlFor="new-product-origin">Origen</label><select id="new-product-origin" value={newProductSupplierType} onChange={(event) => setNewProductSupplierType(event.target.value as 'once' | 'local')}><option value="local">Proveedor local</option><option value="once">Once</option></select></div>
@@ -1274,39 +1390,134 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
           <label className="product-inventory-search" htmlFor="restock-search">Buscar producto</label>
           <input id="restock-search" type="search" value={restockSearch} onChange={(event) => setRestockSearch(event.target.value)} placeholder="Escribí el nombre del producto…" />
           <div className="catalog-list product-inventory-list">{[...products].filter((product) => product.active && product.name.toLocaleLowerCase().includes(restockSearch.toLocaleLowerCase())).sort((first, second) => Number(first.stock <= 0) - Number(second.stock <= 0)).map((product) => <article className={`catalog-card product-inventory-row ${product.stock <= 0 ? 'product-out-of-stock' : ''}`} key={product.id}><div><strong>{product.name}</strong><span>{product.supplierType === 'once' ? 'Once' : 'Proveedor local'}</span></div><form className="product-inventory-stock product-stock-edit" onSubmit={(event) => saveProductStock(event, product)}><label htmlFor={`stock-${product.id}`}>Stock</label><input id={`stock-${product.id}`} type="number" min="0" step="1" value={stockDrafts[product.id] ?? String(product.stock)} onChange={(event) => setStockDrafts((current) => ({ ...current, [product.id]: event.target.value }))} /><button className="secondary" type="submit" disabled={productSaving}>Guardar</button></form><span className="product-inventory-price">{formatAmount(product.salePriceCents)}</span><div className="catalog-actions"><button className="secondary" type="button" onClick={() => { setRestockId(product.id); setRestockQuantity(''); setRestockCost(String(product.currentCostCents / 100)); setRestockSalePrice(String(product.salePriceCents / 100)); }}>Reponer</button><button className="danger-button" type="button" onClick={() => setProductToDelete(product)}>Eliminar</button></div>{restockId === product.id && <form onSubmit={restockProduct} className="inline-form"><div><label htmlFor={`restock-quantity-${product.id}`}>Cantidad a ingresar</label><input id={`restock-quantity-${product.id}`} type="number" min="1" step="1" value={restockQuantity} onChange={(event) => setRestockQuantity(event.target.value)} required /></div><div><label htmlFor={`restock-cost-${product.id}`}>Precio de compra</label><input id={`restock-cost-${product.id}`} type="number" min="0" step="0.01" inputMode="decimal" value={restockCost} onChange={(event) => setRestockCost(event.target.value)} required /></div><div><label htmlFor={`restock-sale-price-${product.id}`}>Precio de venta</label><input id={`restock-sale-price-${product.id}`} type="number" min="0.01" step="0.01" inputMode="decimal" value={restockSalePrice} onChange={(event) => setRestockSalePrice(event.target.value)} required /></div><button disabled={productSaving} type="submit">Guardar compra</button></form>}</article>)}</div>
-        </div>}
-        <form onSubmit={saveProductSale} className="product-sale-form" noValidate>
-          <label htmlFor="product-client">Clienta</label><input id="product-client" value={productClientName} onChange={(event) => setProductClientName(event.target.value)} placeholder="Nombre completo" required />
-          <label htmlFor="product-payment">Medio de pago</label><select id="product-payment" value={productPaymentMethod} onChange={(event) => setProductPaymentMethod(event.target.value as 'cash' | 'transfer')}><option value="transfer">Transferencia</option><option value="cash">Efectivo</option></select>
-          <h3>Elegí los productos</h3>
-          <div className="product-grid">{products.filter((product) => product.active).sort((first, second) => Number(first.stock <= 0) - Number(second.stock <= 0)).map((product) => <label className={`product-option ${product.stock <= product.lowStockThreshold ? 'product-low-stock' : ''} ${product.stock <= 0 ? 'product-out-of-stock' : ''}`} aria-disabled={product.stock <= 0} key={product.id}>
-            <span><strong>{product.name}</strong><small>{formatAmount(product.salePriceCents)} · {product.stock > 0 ? `Stock: ${product.stock}` : 'Sin stock'}</small></span>
-            <input aria-label={`Cantidad de ${product.name}`} type="number" min="0" max={product.stock} value={productQuantities[product.id] ?? ''} onChange={(event) => setProductQuantities((current) => ({ ...current, [product.id]: Math.min(product.stock, Math.max(0, Number(event.target.value) || 0)) }))} disabled={product.stock <= 0} />
-          </label>)}</div>
-          <div className="home-actions"><button disabled={productSaving} type="submit">{productSaving ? 'Guardando…' : 'Registrar venta'}</button></div>
-        </form>
+        </div>
       </section>}
       {isAdmin && productToDelete && <ProductDeleteModal product={productToDelete} saving={productSaving} onCancel={() => setProductToDelete(null)} onConfirm={deleteProduct} />}
       {saleToCancel && <SaleCancelModal sale={saleToCancel} saving={productSaving} onCancel={() => setSaleToCancel(null)} onConfirm={cancelProductSale} />}
       {saleToEdit && <ProductSaleEditModal sale={saleToEdit} products={products} clientName={productClientName} paymentMethod={productPaymentMethod} quantities={productQuantities} saving={productSaving} onClientNameChange={setProductClientName} onPaymentMethodChange={setProductPaymentMethod} onQuantityChange={(productId, quantity) => setProductQuantities((current) => ({ ...current, [productId]: quantity }))} onCancel={() => { setSaleToEdit(null); setEditingProductSaleId(null); }} onSubmit={saveProductSale} />}
+      {addingProductsAttendance && <AddProductsModal attendance={addingProductsAttendance} products={products} paymentMethod={addProductPayment} quantities={addProductQuantities} search={addProductSearch} saving={productSaving} error={addProductError} onPaymentMethodChange={setAddProductPayment} onQuantityChange={(productId, quantity) => setAddProductQuantities((current) => ({ ...current, [productId]: quantity }))} onSearch={setAddProductSearch} onCancel={() => setAddingProductsAttendance(null)} onSubmit={saveAddedProducts} />}
       {attendanceToEdit && <AttendanceEditModal attendance={attendanceToEdit} services={services} clientName={attendanceEditDraft.clientName} selectedServiceIds={attendanceEditDraft.serviceIds} paymentMethod={attendanceEditDraft.paymentMethod} status={attendanceEditDraft.status} amount={attendanceEditDraft.amount} saving={saving} error={error} amountError={fieldErrors.amountCents} onClientNameChange={(value) => setAttendanceEditDraft((current) => ({ ...current, clientName: value }))} onServiceToggle={(serviceId, enabled) => setAttendanceEditDraft((current) => ({ ...current, serviceIds: toggleServiceIds(current.serviceIds, serviceId, enabled) }))} onPaymentMethodChange={(value) => setAttendanceEditDraft((current) => ({ ...current, paymentMethod: value }))} onStatusChange={(value) => setAttendanceEditDraft((current) => ({ ...current, status: value }))} onAmountChange={(value) => setAttendanceEditDraft((current) => ({ ...current, amount: value }))} onCancel={() => { setAttendanceToEdit(null); setEditingId(null); }} onSubmit={(event) => saveAttendance(event, attendanceEditDraft)} />}
       {isAdmin && serviceToDelete && <ServiceDeleteModal service={serviceToDelete} saving={catalogSaving} onCancel={() => setServiceToDelete(null)} onConfirm={deleteCatalogService} />}
     </></div>
   </main>;
 }
 
-function ProductSearchPicker({ products, search, onSearch, quantities, onQuantityChange }: {
+function SummaryClientRows({ attendances, sales, viewingSelf }: {
+  attendances: DailySummary['attendances'];
+  sales: DailySummary['productSales'];
+  viewingSelf: boolean;
+}) {
+  const loose = unlinkedSales(attendances.map((attendance) => attendance.id), sales);
+  return <>
+    {attendances.map((attendance) => {
+      const lines = salesForAttendance(attendance.id, sales);
+      return <div className="summary-client" key={attendance.id}>
+        <div className="summary-attendance"><div><strong>{attendance.clientName}</strong><span>{attendance.serviceName}</span></div><div><b>{attendance.status === 'performed' ? formatAmount(attendance.finalAmountCents) : 'Sin cargo'}</b><span>{formatDisplayTime(attendance.createdAt)} · {paymentLabel(attendance.paymentMethod)}{!viewingSelf && attendance.status === 'performed' ? ` · para NANI ${formatAmount(attendance.amountToNaniCents)}` : ''}</span></div></div>
+        {lines.map((sale) => <div className="summary-product-line" key={sale.id}><span>{sale.items.join(' · ')}</span><span>{formatAmount(sale.totalCents)} · {paymentLabel(sale.paymentMethod)}</span></div>)}
+      </div>;
+    })}
+    {loose.map((sale) => <div className="summary-attendance summary-product-card" key={sale.id}><div><strong>{sale.clientName}</strong><span>{sale.items.join(' · ')}</span></div><div><b>{formatAmount(sale.totalCents)}</b><span>{paymentLabel(sale.paymentMethod)}</span></div></div>)}
+  </>;
+}
+
+function MisAtenciones({ loading, loadError, productError, attendances, visibleAttendances, sales, now, dailyClosure, userId, remainingLabel, onEditAttendance, onEditSale, onCancelSale, onAddProducts }: {
+  loading: boolean;
+  loadError: string;
+  productError: string;
+  attendances: Attendance[];
+  visibleAttendances: Attendance[];
+  sales: ProductSale[];
+  now: number;
+  dailyClosure: DailyClosure | null;
+  userId: string;
+  remainingLabel: (createdAt: string) => string;
+  onEditAttendance: (attendance: Attendance) => void;
+  onEditSale: (sale: ProductSale) => void;
+  onCancelSale: (sale: ProductSale) => void;
+  onAddProducts: (attendance: Attendance) => void;
+}) {
+  const looseSales = unlinkedSales(visibleAttendances.map((attendance) => attendance.id), sales);
+  const rows = [
+    ...visibleAttendances.map((attendance) => ({ kind: 'attendance' as const, at: attendance.createdAt, attendance })),
+    ...looseSales.map((sale) => ({ kind: 'sale' as const, at: sale.createdAt, sale }))
+  ].sort((first, second) => new Date(second.at).getTime() - new Date(first.at).getTime());
+  return <section className="recent" aria-labelledby="recent-title">
+    <div className="section-heading"><h2 id="recent-title">Mis atenciones</h2></div>
+    {productError && <p className="error" role="alert">{productError}</p>}
+    {loading ? <p className="muted" role="status">Cargando tus atenciones…</p> : <>
+    {loadError && <p className="error" role="alert">{loadError}</p>}
+    {(loadError && sales.length === 0) ? null : attendances.length === 0 && sales.length === 0 ? <p className="muted" role="status">Todavía no registraste atenciones.</p> : rows.length === 0 ? <p className="muted" role="status">No hay atenciones para esta fecha.</p> : rows.map((row) => {
+      if (row.kind === 'sale') {
+        const sale = row.sale;
+        const editable = sale.status !== 'cancelled' && recordIsEditable(sale.createdAt, now, dailyClosure);
+        return <article className={`attendance-card product-sale-standalone ${sale.status === 'cancelled' ? 'product-sale-cancelled' : ''}`} key={sale.id}>
+          <div className="attendance-summary"><strong>{sale.clientName}</strong><span>{sale.status === 'cancelled' ? 'Venta cancelada' : sale.items.map((item) => `${item.productName} ×${item.quantity}`).join(' · ')}</span><span className="status-label">Venta de productos</span></div>
+          <div className="attendance-financial">{sale.status === 'cancelled' ? <span className="attendance-amount">Cancelada</span> : <><span className="attendance-amount">Total: {formatAmount(sale.totalCents)} · {paymentLabel(sale.paymentMethod)}</span>{userId !== 'nani' && sale.amountToNaniCents > 0 && <span className="attendance-nani">Entregar a NANI: {formatAmount(sale.amountToNaniCents)}</span>}{sale.commonBoxCents > 0 && <span>Destino: caja común</span>}</>}</div>
+          <div className="attendance-meta"><time className="attendance-time" dateTime={sale.createdAt}>{formatDisplayDateTime(sale.createdAt)}</time>{editable && <><button className="attendance-edit" type="button" onClick={() => onEditSale(sale)}>Editar</button><button className="danger-button attendance-edit" type="button" onClick={() => onCancelSale(sale)}>Cancelar venta</button></>}</div>
+        </article>;
+      }
+      const attendance = row.attendance;
+      const editable = recordIsEditable(attendance.createdAt, now, dailyClosure);
+      const linked = salesForAttendance(attendance.id, sales);
+      const hasCompletedSale = linked.some((sale) => sale.status !== 'cancelled');
+      const statusLabel = attendance.status === 'performed' ? 'Realizada' : attendance.status === 'cancelled' ? 'Cancelada' : 'Ausente';
+      const dayClosed = Boolean(dailyClosure && !dailyClosure.reopenedAt && businessDate(attendance.createdAt) === dailyClosure.businessDate);
+      return <article className={`attendance-card status-${attendance.status}`} key={attendance.id}>
+        <div className="attendance-summary"><strong>{attendance.clientName}</strong><span>{attendance.serviceName}</span><span className="status-label">Estado: <strong>{statusLabel}</strong></span></div>
+        <div className="attendance-financial">{attendance.status === 'performed' ? <><span>Base: {formatAmount(attendance.baseAmountCents)}</span><span className="attendance-amount">Total: {formatAmount(attendance.finalAmountCents)} · {paymentLabel(attendance.paymentMethod)}</span>{userId !== 'nani' && attendance.amountToNaniCents > 0 && <span className="attendance-nani">Entregar a NANI: {formatAmount(attendance.amountToNaniCents)}</span>}</> : <span className="attendance-amount">No es ingreso · importes $0</span>}</div>
+        <div className="attendance-meta"><time className="attendance-time" dateTime={attendance.createdAt}>{formatDisplayDateTime(attendance.createdAt)}</time>{!dayClosed && <span>{remainingLabel(attendance.createdAt)}</span>}{editable && <button className="attendance-edit" type="button" onClick={() => onEditAttendance(attendance)}>Editar atención</button>}{editable && attendance.status === 'performed' && !hasCompletedSale && <button className="attendance-edit" type="button" onClick={() => onAddProducts(attendance)}>Agregar productos</button>}</div>
+        {linked.length > 0 && <div className="attendance-products">{linked.map((sale) => {
+          const saleEditable = sale.status !== 'cancelled' && recordIsEditable(sale.createdAt, now, dailyClosure);
+          return <div className="attendance-product-line" key={sale.id}><span>{sale.status === 'cancelled' ? 'Venta cancelada' : sale.items.map((item) => `${item.productName} ×${item.quantity}`).join(' · ')}</span>{sale.status !== 'cancelled' && <strong>{formatAmount(sale.totalCents)} · {paymentLabel(sale.paymentMethod)}</strong>}{saleEditable && <span className="attendance-product-actions"><button type="button" onClick={() => onEditSale(sale)}>Editar</button><button type="button" className="danger-button" onClick={() => onCancelSale(sale)}>Cancelar venta</button></span>}</div>;
+        })}</div>}
+      </article>;
+    })}
+    </>}
+  </section>;
+}
+
+function AddProductsModal({ attendance, products, paymentMethod, quantities, search, saving, error, onPaymentMethodChange, onQuantityChange, onSearch, onCancel, onSubmit }: {
+  attendance: Attendance;
+  products: Product[];
+  paymentMethod: 'cash' | 'transfer';
+  quantities: Record<string, number>;
+  search: string;
+  saving: boolean;
+  error: string;
+  onPaymentMethodChange: (value: 'cash' | 'transfer') => void;
+  onQuantityChange: (productId: string, quantity: number) => void;
+  onSearch: (value: string) => void;
+  onCancel: () => void;
+  onSubmit: (event: React.FormEvent) => void;
+}) {
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}>
+    <section className="confirm-modal product-edit-modal" role="dialog" aria-modal="true" aria-labelledby="add-products-title">
+      <p className="eyebrow">Agregar productos</p>
+      <h2 id="add-products-title">Venta de {attendance.clientName}</h2>
+      <form onSubmit={onSubmit} className="product-edit-form">
+        <label htmlFor="add-product-payment">Medio de pago</label>
+        <select id="add-product-payment" value={paymentMethod} onChange={(event) => onPaymentMethodChange(event.target.value as 'cash' | 'transfer')}><option value="transfer">Transferencia</option><option value="cash">Efectivo</option></select>
+        <ProductSearchPicker products={products} search={search} onSearch={onSearch} quantities={quantities} onQuantityChange={onQuantityChange} searchId="add-product-search" />
+        {error && <p className="error" role="alert">{error}</p>}
+        <div className="modal-actions"><button className="secondary" type="button" onClick={onCancel} disabled={saving}>Cancelar</button><button type="submit" disabled={saving}>{saving ? 'Guardando…' : 'Guardar venta'}</button></div>
+      </form>
+    </section>
+  </div>;
+}
+
+function ProductSearchPicker({ products, search, onSearch, quantities, onQuantityChange, searchId = 'product-search' }: {
   products: Product[];
   search: string;
   onSearch: (value: string) => void;
   quantities: Record<string, number>;
   onQuantityChange: (productId: string, quantity: number) => void;
+  searchId?: string;
 }) {
   const filtered = products.filter((product) => product.active && product.name.toLocaleLowerCase().includes(search.toLocaleLowerCase()))
     .sort((first, second) => Number(first.stock <= 0) - Number(second.stock <= 0));
   return <section className="product-search-picker" aria-label="Buscar productos">
-    <label htmlFor="product-search">Buscar producto</label>
-    <input id="product-search" type="search" value={search} onChange={(event) => onSearch(event.target.value)} placeholder="Escribí el nombre del producto…" />
+    <label htmlFor={searchId}>Buscar producto</label>
+    <input id={searchId} type="search" value={search} onChange={(event) => onSearch(event.target.value)} placeholder="Escribí el nombre del producto…" />
     <div className="product-search-results">
       {filtered.length === 0 ? <p className="muted">No encontramos productos con esa búsqueda.</p> : filtered.map((product) => <label className={`product-option ${product.stock <= product.lowStockThreshold ? 'product-low-stock' : ''} ${product.stock <= 0 ? 'product-out-of-stock' : ''}`} aria-disabled={product.stock <= 0} key={product.id}>
         <span><strong>{product.name}</strong><small>{formatAmount(product.salePriceCents)} · {product.stock > 0 ? `Stock: ${product.stock}` : 'Sin stock'}</small></span>

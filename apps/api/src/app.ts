@@ -130,6 +130,100 @@ function productFinancials(supplierType: string, sellerId: string, totalCents: n
   };
 }
 
+type SaleItemInput = { productId: string; quantity: number };
+
+function parseSaleItems(rawItems: unknown) {
+  const list = Array.isArray(rawItems) ? rawItems : [];
+  return list.filter((item): item is SaleItemInput => Boolean(item) && typeof item === 'object' && typeof (item as { productId?: unknown }).productId === 'string' && Number.isInteger((item as { quantity?: unknown }).quantity) && (item as { quantity: number }).quantity > 0);
+}
+
+function parseOptionalProductSale(value: unknown): null | { error: Record<string, string> } | { paymentMethod: 'cash' | 'transfer'; items: SaleItemInput[] } {
+  if (value == null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) return { error: { productSale: 'Revisá los productos.' } };
+  const body = value as { paymentMethod?: unknown; items?: unknown };
+  const paymentMethod = body.paymentMethod === 'cash' || body.paymentMethod === 'transfer' ? body.paymentMethod : '';
+  const items = parseSaleItems(body.items);
+  if (!paymentMethod || items.length === 0) return { error: { productSale: 'Elegí el medio de pago y al menos un producto.' } };
+  if (new Set(items.map((item) => item.productId)).size !== items.length) return { error: { items: 'No repitas productos; modificá su cantidad.' } };
+  return { paymentMethod, items };
+}
+
+function saleFailureReply(reply: FastifyReply, failure: unknown) {
+  const message = failure instanceof Error ? failure.message : '';
+  if (message.startsWith('INSUFFICIENT_STOCK:')) {
+    const productName = message.slice('INSUFFICIENT_STOCK:'.length);
+    return reply.code(409).send({ error: { code: 'INSUFFICIENT_STOCK', message: `No hay stock suficiente de ${productName}.` } });
+  }
+  if (message === 'PRODUCT_NOT_FOUND') return reply.code(400).send({ error: { code: 'VALIDATION_ERROR', message: 'Hay productos inválidos o inactivos.' } });
+  if (message === 'ATTENDANCE_HAS_SALE') return reply.code(409).send({ error: { code: 'ATTENDANCE_HAS_SALE', message: 'Esa atención ya tiene una venta.' } });
+  return null;
+}
+
+async function createCompletedSale(tx: Prisma.TransactionClient, input: {
+  sellerId: string;
+  clientName: string;
+  paymentMethod: 'cash' | 'transfer';
+  items: SaleItemInput[];
+  attendanceId?: string | null;
+}) {
+  if (input.attendanceId) {
+    const existing = await tx.productSale.findFirst({ where: { attendanceId: input.attendanceId, status: 'completed' }, select: { id: true } });
+    if (existing) throw new Error('ATTENDANCE_HAS_SALE');
+  }
+  const unique = new Map(input.items.map((item) => [item.productId, item.quantity]));
+  const products = await tx.product.findMany({ where: { id: { in: [...unique.keys()] }, active: true }, include: { purchases: { select: { quantity: true } }, saleItems: { select: { quantity: true } } } });
+  if (products.length !== unique.size) throw new Error('PRODUCT_NOT_FOUND');
+  const lines = products.map((product) => {
+    const quantity = unique.get(product.id)!;
+    const stock = product.purchases.reduce((sum, purchase) => sum + purchase.quantity, 0) - product.saleItems.reduce((sum, item) => sum + item.quantity, 0);
+    if (stock < quantity) throw new Error(`INSUFFICIENT_STOCK:${product.name}`);
+    const lineTotalCents = product.salePriceCents * quantity;
+    const profitCents = (product.salePriceCents - product.currentCostCents) * quantity;
+    return { product, quantity, lineTotalCents, profitCents };
+  });
+  const totalCents = lines.reduce((sum, item) => sum + item.lineTotalCents, 0);
+  const profitCents = lines.reduce((sum, item) => sum + item.profitCents, 0);
+  const financials = lines.reduce((sum, item) => {
+    const line = productFinancials(item.product.supplierType, input.sellerId, item.lineTotalCents, item.profitCents);
+    return {
+      employeeCommissionCents: sum.employeeCommissionCents + line.employeeCommissionCents,
+      amountToNaniCents: sum.amountToNaniCents + line.amountToNaniCents,
+      commonBoxCents: sum.commonBoxCents + line.commonBoxCents
+    };
+  }, { employeeCommissionCents: 0, amountToNaniCents: 0, commonBoxCents: 0 });
+  const created = await tx.productSale.create({
+    data: {
+      id: randomUUID(),
+      sellerId: input.sellerId,
+      clientName: input.clientName,
+      paymentMethod: input.paymentMethod,
+      totalCents,
+      profitCents,
+      ...financials,
+      ...(input.attendanceId ? { attendanceId: input.attendanceId } : {}),
+      items: {
+        create: lines.map((item) => ({
+          id: randomUUID(),
+          productId: item.product.id,
+          quantity: item.quantity,
+          unitCostCents: item.product.currentCostCents,
+          saleUnitPriceCents: item.product.salePriceCents,
+          lineTotalCents: item.lineTotalCents,
+          profitCents: item.profitCents
+        }))
+      }
+    },
+    include: { items: true }
+  });
+  if (input.sellerId !== 'nani' && created.amountToNaniCents > 0) {
+    await tx.dailyRemittance.updateMany({
+      where: { businessDate: businessDate(created.createdAt), employeeId: input.sellerId, sentAt: { not: null } },
+      data: { sentAt: null, receivedAt: null, receivedById: null }
+    });
+  }
+  return created;
+}
+
 async function requireSession(request: FastifyRequest, reply: FastifyReply): Promise<SessionUser | undefined> {
   const session = getSession(request);
   if (!session) {
@@ -509,6 +603,18 @@ export function buildApp(): FastifyInstance {
     if (senaOnly && parsedAmount.state !== 'ok') return validation(reply, { amountCents: 'Ingresá un valor mayor a cero.' });
     const status = senaOnly ? 'performed' : (body.status ?? 'performed');
     const amounts = calculateAttendanceBundleAmounts(session.id, services, body.paymentMethod!, status, senaOnly && parsedAmount.state === 'ok' ? parsedAmount.cents : undefined);
+    const productSale = parseOptionalProductSale((body as { productSale?: unknown }).productSale);
+    if (productSale && 'error' in productSale) return validation(reply, productSale.error);
+    if (productSale && status !== 'performed') return validation(reply, { productSale: 'Cancelada y ausente no llevan productos.' });
+    if (productSale) {
+      const saleDate = businessDate(new Date());
+      if (await prisma.dailyClosure.findFirst({ where: { businessDate: saleDate, reopenedAt: null } })) {
+        return reply.code(409).send({ error: { code: 'DAY_CLOSED', message: 'El cierre del día ya fue confirmado por NANI.' } });
+      }
+      if (await prisma.monthlyClosure.findFirst({ where: { month: saleDate.slice(0, 7), reopenedAt: null } })) {
+        return reply.code(409).send({ error: { code: 'MONTH_CLOSED', message: 'El cierre mensual ya fue confirmado por NANI.' } });
+      }
+    }
     const createdAt = new Date().toISOString();
     const attendance: Attendance = {
       id: randomUUID(),
@@ -524,37 +630,61 @@ export function buildApp(): FastifyInstance {
       createdAt,
       updatedAt: createdAt
     };
-    const persisted = await prisma.attendance.create({
-      data: {
-        id: attendance.id,
-        employeeId: attendance.employeeId,
-        clientName: attendance.clientName,
-        serviceId: attendance.serviceId,
-        serviceIdsJson: JSON.stringify(attendance.serviceIds),
-        paymentMethod: attendance.paymentMethod,
-        status: attendance.status,
-        baseAmountCents: attendance.baseAmountCents,
-        discountCents: attendance.discountCents,
-        finalAmountCents: attendance.finalAmountCents,
-        commissionCents: attendance.commissionCents,
-        amountToNaniCents: attendance.amountToNaniCents,
-        createdAt: new Date(attendance.createdAt),
-        updatedAt: new Date(attendance.updatedAt)
-      },
-      include: { service: true }
-    });
-    await prisma.dailyRemittance.updateMany({
-      where: { businessDate: businessDate(new Date(attendance.createdAt)), employeeId: session.id, sentAt: { not: null } },
-      data: { sentAt: null, receivedAt: null, receivedById: null }
-    });
-    await audit(session.id, 'attendance.created', 'Attendance', attendance.id, { serviceIds, status });
-    return reply.code(201).send({
-      attendance: {
-        ...attendance,
-        serviceName: attendance.serviceName,
-        createdAt: persisted.createdAt.toISOString()
+    const attendanceData = {
+      id: attendance.id,
+      employeeId: attendance.employeeId,
+      clientName: attendance.clientName,
+      serviceId: attendance.serviceId,
+      serviceIdsJson: JSON.stringify(attendance.serviceIds),
+      paymentMethod: attendance.paymentMethod,
+      status: attendance.status,
+      baseAmountCents: attendance.baseAmountCents,
+      discountCents: attendance.discountCents,
+      finalAmountCents: attendance.finalAmountCents,
+      commissionCents: attendance.commissionCents,
+      amountToNaniCents: attendance.amountToNaniCents,
+      createdAt: new Date(attendance.createdAt),
+      updatedAt: new Date(attendance.updatedAt)
+    };
+    try {
+      const saved = productSale
+        ? await prisma.$transaction(async (tx) => {
+          const created = await tx.attendance.create({ data: attendanceData, include: { service: true } });
+          await tx.dailyRemittance.updateMany({
+            where: { businessDate: businessDate(created.createdAt), employeeId: session.id, sentAt: { not: null } },
+            data: { sentAt: null, receivedAt: null, receivedById: null }
+          });
+          const sale = await createCompletedSale(tx, {
+            sellerId: session.id,
+            clientName,
+            paymentMethod: productSale.paymentMethod,
+            items: productSale.items,
+            attendanceId: attendance.id
+          });
+          return { created, sale };
+        })
+        : { created: await prisma.attendance.create({ data: attendanceData, include: { service: true } }), sale: null };
+      if (!productSale) {
+        await prisma.dailyRemittance.updateMany({
+          where: { businessDate: businessDate(saved.created.createdAt), employeeId: session.id, sentAt: { not: null } },
+          data: { sentAt: null, receivedAt: null, receivedById: null }
+        });
       }
-    });
+      await audit(session.id, 'attendance.created', 'Attendance', attendance.id, { serviceIds, status });
+      if (saved.sale) await audit(session.id, 'product_sale.created', 'ProductSale', saved.sale.id, { totalCents: saved.sale.totalCents, itemCount: saved.sale.items.length, attendanceId: attendance.id });
+      return reply.code(201).send({
+        attendance: {
+          ...attendance,
+          serviceName: attendance.serviceName,
+          createdAt: saved.created.createdAt.toISOString()
+        },
+        ...(saved.sale ? { sale: saved.sale } : {})
+      });
+    } catch (failure) {
+      const handled = saleFailureReply(reply, failure);
+      if (handled) return handled;
+      throw failure;
+    }
   });
 
   app.get('/api/v1/attendances/recent', async (request, reply) => {
@@ -723,7 +853,7 @@ export function buildApp(): FastifyInstance {
     return { sales: sales.map((sale) => ({ ...sale, sellerName: sale.seller.displayName, createdAt: sale.createdAt.toISOString(), updatedAt: sale.updatedAt.toISOString(), items: sale.items.map((item) => ({ productId: item.productId, productName: item.product.name, quantity: item.quantity, lineTotalCents: item.lineTotalCents })) })) };
   });
 
-  app.post<{ Body: { clientName?: unknown; paymentMethod?: unknown; items?: unknown } }>('/api/v1/product-sales', async (request, reply) => {
+  app.post<{ Body: { clientName?: unknown; paymentMethod?: unknown; items?: unknown; attendanceId?: unknown } }>('/api/v1/product-sales', async (request, reply) => {
     const session = await requireSession(request, reply);
     if (!session) return;
     const saleDate = businessDate(new Date());
@@ -734,46 +864,29 @@ export function buildApp(): FastifyInstance {
       return reply.code(409).send({ error: { code: 'MONTH_CLOSED', message: 'El cierre mensual ya fue confirmado por NANI.' } });
     }
     const body = request.body ?? {};
-    const clientName = typeof body.clientName === 'string' ? body.clientName.trim() : '';
+    let clientName = typeof body.clientName === 'string' ? body.clientName.trim() : '';
     const paymentMethod = body.paymentMethod === 'cash' || body.paymentMethod === 'transfer' ? body.paymentMethod : '';
-    const rawItems = Array.isArray(body.items) ? body.items : [];
-    const itemInputs = rawItems.filter((item): item is { productId: string; quantity: number } => Boolean(item) && typeof item === 'object' && typeof (item as { productId?: unknown }).productId === 'string' && Number.isInteger((item as { quantity?: unknown }).quantity) && (item as { quantity: number }).quantity > 0);
+    const attendanceId = typeof body.attendanceId === 'string' && body.attendanceId.trim() ? body.attendanceId.trim() : null;
+    const itemInputs = parseSaleItems(body.items);
+    if (attendanceId) {
+      const attendance = await prisma.attendance.findUnique({ where: { id: attendanceId } });
+      if (!attendance || attendance.employeeId !== session.id) return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Atención no encontrada.' } });
+      if (attendance.status !== 'performed') return reply.code(409).send({ error: { code: 'ATTENDANCE_NOT_PERFORMED', message: 'Solo se puede vender sobre una atención realizada.' } });
+      if (Date.now() >= attendance.createdAt.getTime() + ATTENDANCE_EDIT_WINDOW_MS) return reply.code(409).send({ error: { code: 'EDIT_WINDOW_EXPIRED', message: 'La ventana de edición terminó.' } });
+      if (businessDate(attendance.createdAt) !== saleDate) return reply.code(409).send({ error: { code: 'ATTENDANCE_DAY_MISMATCH', message: 'La venta tiene que ser del mismo día que la atención.' } });
+      const remittance = await prisma.dailyRemittance.findUnique({ where: { businessDate_employeeId: { businessDate: saleDate, employeeId: attendance.employeeId } } });
+      if (remittance?.sentAt) return reply.code(409).send({ error: { code: 'REMITTANCE_SENT', message: 'No se puede modificar una venta después de enviar el dinero a NANI.' } });
+      clientName = attendance.clientName;
+    }
     if (!clientName || !paymentMethod || itemInputs.length === 0) return validation(reply, { sale: 'Ingresá clienta, medio de pago y al menos un producto.' });
-    const unique = new Map(itemInputs.map((item) => [item.productId, item.quantity]));
-    if (unique.size !== itemInputs.length) return validation(reply, { items: 'No repitas productos; modificá su cantidad.' });
+    if (new Set(itemInputs.map((item) => item.productId)).size !== itemInputs.length) return validation(reply, { items: 'No repitas productos; modificá su cantidad.' });
     try {
-      const sale = await prisma.$transaction(async (tx) => {
-        const products = await tx.product.findMany({ where: { id: { in: [...unique.keys()] }, active: true }, include: { purchases: { select: { quantity: true } }, saleItems: { select: { quantity: true } } } });
-        if (products.length !== unique.size) throw new Error('PRODUCT_NOT_FOUND');
-        const items = products.map((product) => {
-          const quantity = unique.get(product.id)!;
-          const stock = product.purchases.reduce((sum, purchase) => sum + purchase.quantity, 0) - product.saleItems.reduce((sum, item) => sum + item.quantity, 0);
-          if (stock < quantity) throw new Error(`INSUFFICIENT_STOCK:${product.name}`);
-          const lineTotalCents = product.salePriceCents * quantity;
-          const profitCents = (product.salePriceCents - product.currentCostCents) * quantity;
-          return { product, quantity, lineTotalCents, profitCents };
-        });
-        const totalCents = items.reduce((sum, item) => sum + item.lineTotalCents, 0);
-        const profitCents = items.reduce((sum, item) => sum + item.profitCents, 0);
-        const financials = items.reduce((sum, item) => {
-          const line = productFinancials(item.product.supplierType, session.id, item.lineTotalCents, item.profitCents);
-          return { employeeCommissionCents: sum.employeeCommissionCents + line.employeeCommissionCents, amountToNaniCents: sum.amountToNaniCents + line.amountToNaniCents, commonBoxCents: sum.commonBoxCents + line.commonBoxCents };
-        }, { employeeCommissionCents: 0, amountToNaniCents: 0, commonBoxCents: 0 });
-        const created = await tx.productSale.create({ data: { id: randomUUID(), sellerId: session.id, clientName, paymentMethod, totalCents, profitCents, ...financials, items: { create: items.map((item) => ({ id: randomUUID(), productId: item.product.id, quantity: item.quantity, unitCostCents: item.product.currentCostCents, saleUnitPriceCents: item.product.salePriceCents, lineTotalCents: item.lineTotalCents, profitCents: item.profitCents })) } }, include: { items: true } });
-        if (session.id !== 'nani' && created.amountToNaniCents > 0) {
-          await tx.dailyRemittance.updateMany({
-            where: { businessDate: businessDate(created.createdAt), employeeId: session.id, sentAt: { not: null } },
-            data: { sentAt: null, receivedAt: null, receivedById: null }
-          });
-        }
-        return created;
-      });
-      await audit(session.id, 'product_sale.created', 'ProductSale', sale.id, { totalCents: sale.totalCents, itemCount: sale.items.length });
+      const sale = await prisma.$transaction((tx) => createCompletedSale(tx, { sellerId: session.id, clientName, paymentMethod, items: itemInputs, attendanceId }));
+      await audit(session.id, 'product_sale.created', 'ProductSale', sale.id, { totalCents: sale.totalCents, itemCount: sale.items.length, attendanceId });
       return reply.code(201).send({ sale });
     } catch (failure) {
-      const message = failure instanceof Error ? failure.message : '';
-      if (message.startsWith('INSUFFICIENT_STOCK:')) return reply.code(409).send({ error: { code: 'INSUFFICIENT_STOCK', message: `No hay stock suficiente de ${message.slice(18)}.` } });
-      if (message === 'PRODUCT_NOT_FOUND') return reply.code(400).send({ error: { code: 'VALIDATION_ERROR', message: 'Hay productos inválidos o inactivos.' } });
+      const handled = saleFailureReply(reply, failure);
+      if (handled) return handled;
       throw failure;
     }
   });
@@ -822,9 +935,8 @@ export function buildApp(): FastifyInstance {
       await audit(session.id, 'product_sale.updated', 'ProductSale', sale.id, { totalCents: sale.totalCents, itemCount: sale.items.length });
       return { sale };
     } catch (failure) {
-      const message = failure instanceof Error ? failure.message : '';
-      if (message.startsWith('INSUFFICIENT_STOCK:')) return reply.code(409).send({ error: { code: 'INSUFFICIENT_STOCK', message: `No hay stock suficiente de ${message.slice(18)}.` } });
-      if (message === 'PRODUCT_NOT_FOUND') return reply.code(400).send({ error: { code: 'VALIDATION_ERROR', message: 'Hay productos inválidos o inactivos.' } });
+      const handled = saleFailureReply(reply, failure);
+      if (handled) return handled;
       throw failure;
     }
   });
@@ -944,7 +1056,8 @@ export function buildApp(): FastifyInstance {
           createdAt: attendance.createdAt.toISOString()
         })),
       productSales: productSales.map((sale) => ({
-        id: sale.id, sellerName: sale.seller.displayName, clientName: sale.clientName,
+        id: sale.id, sellerId: sale.sellerId, attendanceId: sale.attendanceId, paymentMethod: sale.paymentMethod,
+        sellerName: sale.seller.displayName, clientName: sale.clientName,
         totalCents: sale.totalCents, amountToNaniCents: sale.amountToNaniCents, commonBoxCents: sale.commonBoxCents,
         createdAt: sale.createdAt.toISOString(), items: sale.items.map((item) => `${item.product.name} ×${item.quantity}`)
       }))

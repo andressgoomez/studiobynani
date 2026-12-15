@@ -988,4 +988,545 @@ describe('atenciones', () => {
       await prisma.$disconnect();
     }
   });
+
+  describe('venta de producto en la atención', () => {
+    function todayInArgentina() {
+      return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Argentina/Buenos_Aires', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    }
+
+    async function openWorld() {
+      const nani = await authenticated('nani');
+      const lula = await authenticated('lula');
+      const prisma = new PrismaClient();
+      const date = todayInArgentina();
+      const previousRemittance = await prisma.dailyRemittance.findUnique({ where: { businessDate_employeeId: { businessDate: date, employeeId: 'lula' } } });
+      const previousClosure = await prisma.dailyClosure.findUnique({ where: { businessDate: date } });
+      const createdProductIds: string[] = [];
+      const createdPurchaseIds: string[] = [];
+      const createdSaleIds: string[] = [];
+      const createdAttendanceIds: string[] = [];
+      return {
+        nani, lula, prisma, date, createdProductIds, createdPurchaseIds, createdSaleIds, createdAttendanceIds,
+        async cleanup() {
+          const linkedSales = createdAttendanceIds.length
+            ? await prisma.productSale.findMany({ where: { attendanceId: { in: createdAttendanceIds } }, select: { id: true } })
+            : [];
+          const saleIds = [...new Set([...createdSaleIds, ...linkedSales.map((sale) => sale.id)])];
+          if (saleIds.length) {
+            await prisma.productSaleItem.deleteMany({ where: { saleId: { in: saleIds } } });
+            await prisma.productSale.deleteMany({ where: { id: { in: saleIds } } });
+            await prisma.auditLog.deleteMany({ where: { entityType: 'ProductSale', entityId: { in: saleIds } } });
+          }
+          if (createdAttendanceIds.length) {
+            await prisma.attendance.deleteMany({ where: { id: { in: createdAttendanceIds } } });
+            await prisma.auditLog.deleteMany({ where: { entityType: 'Attendance', entityId: { in: createdAttendanceIds } } });
+          }
+          if (createdProductIds.length) {
+            const purchases = await prisma.productPurchase.findMany({ where: { productId: { in: createdProductIds } }, select: { id: true } });
+            if (purchases.length) await prisma.auditLog.deleteMany({ where: { entityType: 'ProductPurchase', entityId: { in: purchases.map((purchase) => purchase.id) } } });
+            await prisma.productPurchase.deleteMany({ where: { productId: { in: createdProductIds } } });
+            await prisma.product.deleteMany({ where: { id: { in: createdProductIds } } });
+            await prisma.auditLog.deleteMany({ where: { entityType: 'Product', entityId: { in: createdProductIds } } });
+          }
+          if (createdPurchaseIds.length) await prisma.auditLog.deleteMany({ where: { entityType: 'ProductPurchase', entityId: { in: createdPurchaseIds } } });
+          if (previousRemittance) {
+            await prisma.dailyRemittance.update({
+              where: { businessDate_employeeId: { businessDate: date, employeeId: 'lula' } },
+              data: { amountCents: previousRemittance.amountCents, sentAt: previousRemittance.sentAt, receivedAt: previousRemittance.receivedAt, receivedById: previousRemittance.receivedById }
+            });
+          } else {
+            await prisma.dailyRemittance.deleteMany({ where: { businessDate: date, employeeId: 'lula' } });
+          }
+          if (previousClosure) {
+            await prisma.dailyClosure.update({
+              where: { businessDate: date },
+              data: { confirmedAt: previousClosure.confirmedAt, confirmedById: previousClosure.confirmedById, reopenedAt: previousClosure.reopenedAt, reopenedById: previousClosure.reopenedById }
+            });
+          } else {
+            await prisma.dailyClosure.deleteMany({ where: { businessDate: date } });
+          }
+          await prisma.$disconnect();
+        }
+      };
+    }
+
+    async function createProduct(world: Awaited<ReturnType<typeof openWorld>>, name: string, supplierType: 'once' | 'local', quantity: number) {
+      const created = await world.nani.app.inject({
+        method: 'POST', url: '/api/v1/admin/products', headers: { cookie: world.nani.cookie },
+        payload: { name, supplierType, supplierName: 'Prueba atención', currentCostCents: 4000, salePriceCents: 10000, lowStockThreshold: 1 }
+      });
+      expect(created.statusCode).toBe(201);
+      const productId = created.json().product.id as string;
+      world.createdProductIds.push(productId);
+      if (quantity > 0) {
+        const purchase = await world.nani.app.inject({
+          method: 'POST', url: `/api/v1/admin/products/${productId}/purchases`, headers: { cookie: world.nani.cookie },
+          payload: { quantity, unitCostCents: 4000, salePriceCents: 10000, supplierName: 'Prueba atención', purchasedAt: world.date }
+        });
+        expect(purchase.statusCode).toBe(201);
+        world.createdPurchaseIds.push(purchase.json().purchase.id as string);
+      }
+      return productId;
+    }
+
+    async function stockOf(world: Awaited<ReturnType<typeof openWorld>>, productId: string) {
+      const listed = await world.nani.app.inject({ method: 'GET', url: '/api/v1/products', headers: { cookie: world.nani.cookie } });
+      return listed.json().products.find((product: { id: string }) => product.id === productId).stock as number;
+    }
+
+    async function lulaDay(world: Awaited<ReturnType<typeof openWorld>>) {
+      const summary = await world.nani.app.inject({ method: 'GET', url: `/api/v1/admin/daily-summary?date=${world.date}`, headers: { cookie: world.nani.cookie } });
+      expect(summary.statusCode).toBe(200);
+      return summary.json().employees.find((employee: { employeeId: string }) => employee.employeeId === 'lula');
+    }
+
+    it('guarda solo el servicio y no crea una venta', async () => {
+      const world = await openWorld();
+      try {
+        const response = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: { clientName: 'Pepa solo servicio', serviceId: 'perfilado-cejas', paymentMethod: 'transfer' }
+        });
+        expect(response.statusCode).toBe(201);
+        world.createdAttendanceIds.push(response.json().attendance.id);
+        expect(response.json().sale).toBeUndefined();
+        expect(await world.prisma.productSale.count({ where: { clientName: 'Pepa solo servicio' } })).toBe(0);
+      } finally {
+        await world.cleanup();
+      }
+    });
+
+    it('guarda servicio y productos juntos, y si no hay stock no deja ninguno', async () => {
+      const world = await openWorld();
+      try {
+        const productId = await createProduct(world, 'Fortificador sin stock', 'local', 0);
+        const rejected = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: {
+            clientName: 'Pepa sin stock', serviceId: 'perfilado-cejas', paymentMethod: 'transfer',
+            productSale: { paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+          }
+        });
+        expect(rejected.statusCode).toBe(409);
+        expect(rejected.json().error.message).toContain('Fortificador sin stock');
+        expect(await world.prisma.attendance.findFirst({ where: { clientName: 'Pepa sin stock' } })).toBeNull();
+        expect(await world.prisma.productSale.findFirst({ where: { clientName: 'Pepa sin stock' } })).toBeNull();
+        expect(await stockOf(world, productId)).toBe(0);
+
+        const purchase = await world.nani.app.inject({
+          method: 'POST', url: `/api/v1/admin/products/${productId}/purchases`, headers: { cookie: world.nani.cookie },
+          payload: { quantity: 2, unitCostCents: 4000, salePriceCents: 10000, supplierName: 'Prueba atención', purchasedAt: world.date }
+        });
+        expect(purchase.statusCode).toBe(201);
+        const saved = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: {
+            clientName: 'Pepa con stock', serviceId: 'perfilado-cejas', paymentMethod: 'transfer',
+            productSale: { paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+          }
+        });
+        expect(saved.statusCode).toBe(201);
+        world.createdAttendanceIds.push(saved.json().attendance.id);
+        world.createdSaleIds.push(saved.json().sale.id);
+        expect(saved.json().sale.attendanceId).toBe(saved.json().attendance.id);
+        expect(saved.json().sale.items).toEqual([expect.objectContaining({ quantity: 1 })]);
+        expect(saved.json().sale.totalCents).toBe(10000);
+        expect(await stockOf(world, productId)).toBe(1);
+      } finally {
+        await world.cleanup();
+      }
+    });
+
+    it('guarda solo el producto, sin atención y sin vínculo', async () => {
+      const world = await openWorld();
+      try {
+        const productId = await createProduct(world, 'Fortificador suelto', 'local', 1);
+        expect((await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/product-sales', headers: { cookie: world.lula.cookie },
+          payload: { clientName: 'Pepa sin cantidad', paymentMethod: 'cash', items: [] }
+        })).statusCode).toBe(400);
+        const before = await world.prisma.attendance.count({ where: { clientName: 'Pepa solo producto' } });
+        const saved = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/product-sales', headers: { cookie: world.lula.cookie },
+          payload: { clientName: 'Pepa solo producto', paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+        });
+        expect(saved.statusCode).toBe(201);
+        world.createdSaleIds.push(saved.json().sale.id);
+        expect(saved.json().sale.attendanceId).toBeNull();
+        expect(await world.prisma.attendance.count({ where: { clientName: 'Pepa solo producto' } })).toBe(before);
+        const recent = await world.lula.app.inject({ method: 'GET', url: `/api/v1/product-sales/recent?date=${world.date}`, headers: { cookie: world.lula.cookie } });
+        expect(recent.json().sales).toEqual(expect.arrayContaining([expect.objectContaining({ id: saved.json().sale.id, attendanceId: null, clientName: 'Pepa solo producto' })]));
+      } finally {
+        await world.cleanup();
+      }
+    });
+
+    it('no vende productos en una atención cancelada o ausente', async () => {
+      const world = await openWorld();
+      try {
+        const productId = await createProduct(world, 'Fortificador estado', 'local', 2);
+        for (const status of ['cancelled', 'absent'] as const) {
+          const rejected = await world.lula.app.inject({
+            method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+            payload: {
+              clientName: `Pepa ${status} con producto`, serviceId: 'perfilado-cejas', paymentMethod: 'cash', status,
+              productSale: { paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+            }
+          });
+          expect(rejected.statusCode).toBe(400);
+          expect(await world.prisma.attendance.findFirst({ where: { clientName: `Pepa ${status} con producto` } })).toBeNull();
+          const saved = await world.lula.app.inject({
+            method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+            payload: { clientName: `Pepa ${status} sin producto`, serviceId: 'perfilado-cejas', paymentMethod: 'cash', status }
+          });
+          expect(saved.statusCode).toBe(201);
+          world.createdAttendanceIds.push(saved.json().attendance.id);
+          expect(await world.prisma.productSale.count({ where: { clientName: `Pepa ${status} sin producto` } })).toBe(0);
+          const later = await world.lula.app.inject({
+            method: 'POST', url: '/api/v1/product-sales', headers: { cookie: world.lula.cookie },
+            payload: { attendanceId: saved.json().attendance.id, clientName: 'Otro nombre', paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+          });
+          expect(later.statusCode).toBe(409);
+          expect(later.json().error.code).toBe('ATTENDANCE_NOT_PERFORMED');
+        }
+        expect(await stockOf(world, productId)).toBe(2);
+      } finally {
+        await world.cleanup();
+      }
+    });
+
+    it('cuelga la venta de la visita indicada y no de la otra con el mismo nombre', async () => {
+      const world = await openWorld();
+      try {
+        const productId = await createProduct(world, 'Fortificador segunda visita', 'local', 1);
+        const first = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: { clientName: 'Pepa dos visitas', serviceId: 'perfilado-cejas', paymentMethod: 'transfer' }
+        });
+        const second = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: {
+            clientName: 'Pepa dos visitas', serviceId: 'perfilado-cejas', paymentMethod: 'transfer',
+            productSale: { paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+          }
+        });
+        expect(first.statusCode).toBe(201);
+        expect(second.statusCode).toBe(201);
+        world.createdAttendanceIds.push(first.json().attendance.id, second.json().attendance.id);
+        world.createdSaleIds.push(second.json().sale.id);
+        expect(second.json().sale.attendanceId).toBe(second.json().attendance.id);
+        expect(await world.prisma.productSale.count({ where: { attendanceId: first.json().attendance.id } })).toBe(0);
+      } finally {
+        await world.cleanup();
+      }
+    });
+
+    it('permite sumar una venta a una atención realizada y la rechaza fuera de regla', async () => {
+      const world = await openWorld();
+      try {
+        const productId = await createProduct(world, 'Fortificador después', 'local', 3);
+        const created = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: { clientName: 'Pepa agregar', serviceId: 'perfilado-cejas', paymentMethod: 'transfer' }
+        });
+        const attendanceId = created.json().attendance.id as string;
+        world.createdAttendanceIds.push(attendanceId);
+        const added = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/product-sales', headers: { cookie: world.lula.cookie },
+          payload: { attendanceId, clientName: 'Otro nombre', paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+        });
+        expect(added.statusCode).toBe(201);
+        world.createdSaleIds.push(added.json().sale.id);
+        expect(added.json().sale).toMatchObject({ attendanceId, clientName: 'Pepa agregar', paymentMethod: 'cash' });
+        expect(await stockOf(world, productId)).toBe(2);
+        const duplicate = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/product-sales', headers: { cookie: world.lula.cookie },
+          payload: { attendanceId, clientName: 'Pepa agregar', paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+        });
+        expect(duplicate.statusCode).toBe(409);
+        expect(await stockOf(world, productId)).toBe(2);
+        const cancelled = await world.lula.app.inject({
+          method: 'POST', url: `/api/v1/product-sales/${added.json().sale.id}/cancel`, headers: { cookie: world.lula.cookie }
+        });
+        expect(cancelled.statusCode).toBe(200);
+        expect(await stockOf(world, productId)).toBe(3);
+        const again = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/product-sales', headers: { cookie: world.lula.cookie },
+          payload: { attendanceId, clientName: 'Pepa agregar', paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+        });
+        expect(again.statusCode).toBe(201);
+        world.createdSaleIds.push(again.json().sale.id);
+        expect(again.json().sale.attendanceId).toBe(attendanceId);
+        expect(await stockOf(world, productId)).toBe(2);
+
+        const other = await authenticated('lola');
+        const foreign = await other.app.inject({
+          method: 'POST', url: '/api/v1/product-sales', headers: { cookie: other.cookie },
+          payload: { attendanceId, clientName: 'Pepa agregar', paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+        });
+        expect(foreign.statusCode).toBe(404);
+        expect(await stockOf(world, productId)).toBe(2);
+
+        const expiredAttendance = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: { clientName: 'Pepa vencida', serviceId: 'perfilado-cejas', paymentMethod: 'transfer' }
+        });
+        const expiredId = expiredAttendance.json().attendance.id as string;
+        world.createdAttendanceIds.push(expiredId);
+        await world.prisma.attendance.update({ where: { id: expiredId }, data: { createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000) } });
+        const expired = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/product-sales', headers: { cookie: world.lula.cookie },
+          payload: { attendanceId: expiredId, clientName: 'Pepa vencida', paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+        });
+        expect(expired.statusCode).toBe(409);
+        expect(expired.json().error.code).toBe('EDIT_WINDOW_EXPIRED');
+
+        const otherDay = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: { clientName: 'Pepa otro día', serviceId: 'perfilado-cejas', paymentMethod: 'transfer' }
+        });
+        const otherDayId = otherDay.json().attendance.id as string;
+        world.createdAttendanceIds.push(otherDayId);
+        const boundary = new Date(new Date(`${world.date}T00:00:00-03:00`).getTime() - 60 * 1000);
+        await world.prisma.attendance.update({ where: { id: otherDayId }, data: { createdAt: boundary } });
+        const mismatched = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/product-sales', headers: { cookie: world.lula.cookie },
+          payload: { attendanceId: otherDayId, clientName: 'Pepa otro día', paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+        });
+        expect(mismatched.statusCode).toBe(409);
+        const withinWindow = Date.now() < boundary.getTime() + 24 * 60 * 60 * 1000;
+        expect(mismatched.json().error.code).toBe(withinWindow ? 'ATTENDANCE_DAY_MISMATCH' : 'EDIT_WINDOW_EXPIRED');
+
+        const closedAttendance = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: { clientName: 'Pepa cierre', serviceId: 'perfilado-cejas', paymentMethod: 'transfer' }
+        });
+        const closedId = closedAttendance.json().attendance.id as string;
+        world.createdAttendanceIds.push(closedId);
+        await world.prisma.dailyClosure.upsert({
+          where: { businessDate: world.date },
+          update: { confirmedAt: new Date(), reopenedAt: null, reopenedById: null },
+          create: { id: `closure-${world.date}`, businessDate: world.date, confirmedAt: new Date(), confirmedById: 'nani' }
+        });
+        const closed = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/product-sales', headers: { cookie: world.lula.cookie },
+          payload: { attendanceId: closedId, clientName: 'Pepa cierre', paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+        });
+        expect(closed.statusCode).toBe(409);
+        expect(closed.json().error.code).toBe('DAY_CLOSED');
+        await world.prisma.dailyClosure.update({
+          where: { businessDate: world.date },
+          data: { reopenedAt: new Date(), reopenedById: 'nani' }
+        });
+
+        const sentAttendance = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: { clientName: 'Pepa entrega', serviceId: 'perfilado-cejas', paymentMethod: 'transfer' }
+        });
+        const sentId = sentAttendance.json().attendance.id as string;
+        world.createdAttendanceIds.push(sentId);
+        expect((await world.lula.app.inject({ method: 'POST', url: `/api/v1/daily-remittances/${world.date}/mark-sent`, headers: { cookie: world.lula.cookie } })).statusCode).toBe(200);
+        const sent = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/product-sales', headers: { cookie: world.lula.cookie },
+          payload: { attendanceId: sentId, clientName: 'Pepa entrega', paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+        });
+        expect(sent.statusCode).toBe(409);
+        expect(sent.json().error.code).toBe('REMITTANCE_SENT');
+        expect(await stockOf(world, productId)).toBe(2);
+      } finally {
+        await world.cleanup();
+      }
+    });
+
+    it('guarda el servicio por transferencia y el producto en efectivo, y el resumen suma cada medio', async () => {
+      const world = await openWorld();
+      try {
+        const productId = await createProduct(world, 'Fortificador efectivo', 'local', 1);
+        const before = await lulaDay(world);
+        const saved = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: {
+            clientName: 'Pepa medios', serviceId: 'perfilado-cejas', paymentMethod: 'transfer',
+            productSale: { paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+          }
+        });
+        expect(saved.statusCode).toBe(201);
+        world.createdAttendanceIds.push(saved.json().attendance.id);
+        world.createdSaleIds.push(saved.json().sale.id);
+        expect(saved.json().attendance.paymentMethod).toBe('transfer');
+        expect(saved.json().attendance.finalAmountCents).toBe(2450000);
+        expect(saved.json().sale.paymentMethod).toBe('cash');
+        expect(saved.json().sale.totalCents).toBe(10000);
+        const after = await lulaDay(world);
+        expect(after.transferCents - before.transferCents).toBe(2450000);
+        expect(after.cashCents - before.cashCents).toBe(10000);
+        const summary = await world.nani.app.inject({ method: 'GET', url: `/api/v1/admin/daily-summary?date=${world.date}`, headers: { cookie: world.nani.cookie } });
+        expect(summary.json().productSales).toEqual(expect.arrayContaining([
+          expect.objectContaining({ id: saved.json().sale.id, attendanceId: saved.json().attendance.id, paymentMethod: 'cash', sellerId: 'lula' })
+        ]));
+      } finally {
+        await world.cleanup();
+      }
+    });
+
+    it('aplica la caja común de Once y la entrega del proveedor local cuando la venta sale con la atención', async () => {
+      const world = await openWorld();
+      try {
+        const onceId = await createProduct(world, 'Rimel Once atención', 'once', 1);
+        const localId = await createProduct(world, 'Rimel local atención', 'local', 1);
+        const before = await lulaDay(world);
+        const onceSaved = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: {
+            clientName: 'Pepa once', serviceId: 'perfilado-cejas', paymentMethod: 'transfer',
+            productSale: { paymentMethod: 'cash', items: [{ productId: onceId, quantity: 1 }] }
+          }
+        });
+        expect(onceSaved.statusCode).toBe(201);
+        world.createdAttendanceIds.push(onceSaved.json().attendance.id);
+        world.createdSaleIds.push(onceSaved.json().sale.id);
+        expect(onceSaved.json().sale).toMatchObject({ employeeCommissionCents: 0, amountToNaniCents: 0, commonBoxCents: 10000 });
+        const localSaved = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: {
+            clientName: 'Pepa local', serviceId: 'perfilado-cejas', paymentMethod: 'transfer',
+            productSale: { paymentMethod: 'cash', items: [{ productId: localId, quantity: 1 }] }
+          }
+        });
+        expect(localSaved.statusCode).toBe(201);
+        world.createdAttendanceIds.push(localSaved.json().attendance.id);
+        world.createdSaleIds.push(localSaved.json().sale.id);
+        expect(localSaved.json().sale).toMatchObject({ employeeCommissionCents: 2400, amountToNaniCents: 7600, commonBoxCents: 0 });
+        const after = await lulaDay(world);
+        expect(after.commonBoxCents - before.commonBoxCents).toBe(10000);
+        expect(after.productAmountToNaniCents - before.productAmountToNaniCents).toBe(7600);
+        expect(after.amountToNaniCents - before.amountToNaniCents).toBe(735000 * 2 + 7600);
+      } finally {
+        await world.cleanup();
+      }
+    });
+
+    it('al guardar un servicio con un producto Once reabre la entrega ya enviada y recibida', async () => {
+      const world = await openWorld();
+      try {
+        const onceId = await createProduct(world, 'Rimel Once reabre entrega', 'once', 1);
+        expect((await world.lula.app.inject({ method: 'POST', url: `/api/v1/daily-remittances/${world.date}/mark-sent`, headers: { cookie: world.lula.cookie } })).statusCode).toBe(200);
+        expect((await world.nani.app.inject({ method: 'POST', url: `/api/v1/admin/daily-remittances/${world.date}/lula/mark-received`, headers: { cookie: world.nani.cookie } })).statusCode).toBe(200);
+        const saved = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: {
+            clientName: 'Pepa once reabre', serviceId: 'perfilado-cejas', paymentMethod: 'transfer',
+            productSale: { paymentMethod: 'cash', items: [{ productId: onceId, quantity: 1 }] }
+          }
+        });
+        expect(saved.statusCode).toBe(201);
+        world.createdAttendanceIds.push(saved.json().attendance.id);
+        world.createdSaleIds.push(saved.json().sale.id);
+        const remittance = await world.prisma.dailyRemittance.findUnique({ where: { businessDate_employeeId: { businessDate: world.date, employeeId: 'lula' } } });
+        expect(remittance).toMatchObject({ sentAt: null, receivedAt: null, receivedById: null });
+      } finally {
+        await world.cleanup();
+      }
+    });
+
+    it('rechaza dos líneas del mismo producto en el alta combinada', async () => {
+      const world = await openWorld();
+      try {
+        const productId = await createProduct(world, 'Fortificador repetido', 'local', 2);
+        const rejected = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: {
+            clientName: 'Pepa producto repetido', serviceId: 'perfilado-cejas', paymentMethod: 'transfer',
+            productSale: { paymentMethod: 'cash', items: [{ productId, quantity: 1 }, { productId, quantity: 1 }] }
+          }
+        });
+        expect(rejected.statusCode).toBe(400);
+        expect(await world.prisma.attendance.findFirst({ where: { clientName: 'Pepa producto repetido' } })).toBeNull();
+        expect(await world.prisma.productSale.count({ where: { clientName: 'Pepa producto repetido' } })).toBe(0);
+        expect(await stockOf(world, productId)).toBe(2);
+      } finally {
+        await world.cleanup();
+      }
+    });
+
+    it('permite vender un producto junto con la seña', async () => {
+      const world = await openWorld();
+      const linked = await world.prisma.user.findUnique({ where: { id: 'lula' }, include: { services: { where: { id: 'sena' }, select: { id: true } } } });
+      const hadSena = Boolean(linked?.services.length);
+      if (!hadSena) await world.prisma.user.update({ where: { id: 'lula' }, data: { services: { connect: { id: 'sena' } } } });
+      try {
+        const productId = await createProduct(world, 'Fortificador seña', 'local', 1);
+        const saved = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: {
+            clientName: 'Pepa seña', serviceId: 'sena', paymentMethod: 'transfer', amountCents: 500000,
+            productSale: { paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+          }
+        });
+        expect(saved.statusCode).toBe(201);
+        world.createdAttendanceIds.push(saved.json().attendance.id);
+        world.createdSaleIds.push(saved.json().sale.id);
+        expect(saved.json().attendance.status).toBe('performed');
+        expect(saved.json().sale.attendanceId).toBe(saved.json().attendance.id);
+      } finally {
+        if (!hadSena) await world.prisma.user.update({ where: { id: 'lula' }, data: { services: { disconnect: { id: 'sena' } } } });
+        await world.cleanup();
+      }
+    });
+
+    it('no guarda la atención con productos si el día o el mes ya están cerrados', async () => {
+      const world = await openWorld();
+      const month = world.date.slice(0, 7);
+      const previousMonth = await world.prisma.monthlyClosure.findUnique({ where: { month } });
+      try {
+        const productId = await createProduct(world, 'Fortificador cierre combinado', 'local', 2);
+        await world.prisma.dailyClosure.upsert({
+          where: { businessDate: world.date },
+          update: { confirmedAt: new Date(), reopenedAt: null, reopenedById: null },
+          create: { id: `closure-${world.date}`, businessDate: world.date, confirmedAt: new Date(), confirmedById: 'nani' }
+        });
+        const dayClosed = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: {
+            clientName: 'Pepa día cerrado con producto', serviceId: 'perfilado-cejas', paymentMethod: 'transfer',
+            productSale: { paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+          }
+        });
+        expect(dayClosed.statusCode).toBe(409);
+        expect(dayClosed.json().error.code).toBe('DAY_CLOSED');
+        expect(await world.prisma.attendance.findFirst({ where: { clientName: 'Pepa día cerrado con producto' } })).toBeNull();
+        expect(await world.prisma.productSale.count({ where: { clientName: 'Pepa día cerrado con producto' } })).toBe(0);
+        expect(await stockOf(world, productId)).toBe(2);
+        await world.prisma.dailyClosure.update({ where: { businessDate: world.date }, data: { reopenedAt: new Date(), reopenedById: 'nani' } });
+
+        await world.prisma.monthlyClosure.upsert({
+          where: { month },
+          update: { confirmedAt: new Date(), reopenedAt: null, reopenedById: null },
+          create: { id: `month-${month}`, month, confirmedAt: new Date(), confirmedById: 'nani' }
+        });
+        const monthClosed = await world.lula.app.inject({
+          method: 'POST', url: '/api/v1/attendances', headers: { cookie: world.lula.cookie },
+          payload: {
+            clientName: 'Pepa mes cerrado con producto', serviceId: 'perfilado-cejas', paymentMethod: 'transfer',
+            productSale: { paymentMethod: 'cash', items: [{ productId, quantity: 1 }] }
+          }
+        });
+        expect(monthClosed.statusCode).toBe(409);
+        expect(monthClosed.json().error.code).toBe('MONTH_CLOSED');
+        expect(await world.prisma.attendance.findFirst({ where: { clientName: 'Pepa mes cerrado con producto' } })).toBeNull();
+        expect(await world.prisma.productSale.count({ where: { clientName: 'Pepa mes cerrado con producto' } })).toBe(0);
+        expect(await stockOf(world, productId)).toBe(2);
+      } finally {
+        if (previousMonth) {
+          await world.prisma.monthlyClosure.update({
+            where: { month },
+            data: { confirmedAt: previousMonth.confirmedAt, confirmedById: previousMonth.confirmedById, reopenedAt: previousMonth.reopenedAt, reopenedById: previousMonth.reopenedById }
+          });
+        } else {
+          await world.prisma.monthlyClosure.deleteMany({ where: { month } });
+        }
+        await world.cleanup();
+      }
+    });
+  });
 });

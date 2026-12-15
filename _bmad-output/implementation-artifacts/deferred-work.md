@@ -115,3 +115,11 @@
 - source_spec: `_bmad-output/implementation-artifacts/spec-precios-efectivo-redondeados.md`
   summary: La lista de maquillaje, prueba de maquillaje y servicios de LEDIS en las reglas sigue distinta del catálogo.
   evidence: Esos precios y duraciones ya no coincidían antes de fijar el efectivo redondeado. La captura de este cambio no los incluía.
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-venta-producto-en-atencion.md`
+  summary: Dos ventas simultáneas del último unidad pueden pasar las dos, porque el stock se calcula en memoria.
+  evidence: El alta de venta ya restaba compras menos ítems vendidos sin bloquear la fila del producto. Esta historia reutiliza ese cálculo.
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-venta-producto-en-atencion.md`
+  summary: Si editar o cancelar una venta falla, el aviso queda detrás del modal.
+  evidence: El error se escribía en la página y el modal ya la tapaba antes de sacar «Registrar venta» del tab Productos.

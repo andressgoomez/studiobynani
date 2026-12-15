@@ -60,8 +60,9 @@ model Attendance {
   amountToNaniCents Int
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
-  employee          User     @relation(fields: [employeeId], references: [id])
-  service           Service  @relation(fields: [serviceId], references: [id])
+  employee          User          @relation(fields: [employeeId], references: [id])
+  service           Service       @relation(fields: [serviceId], references: [id])
+  productSales      ProductSale[]
 
   @@index([employeeId, createdAt])
   @@index([serviceId])
@@ -175,12 +176,15 @@ model ProductSale {
   amountToNaniCents     Int
   commonBoxCents        Int
   status                String            @default("completed")
+  attendanceId          String?
   createdAt             DateTime          @default(now())
   updatedAt             DateTime          @updatedAt
   seller                User              @relation(fields: [sellerId], references: [id])
+  attendance            Attendance?       @relation(fields: [attendanceId], references: [id], onDelete: Restrict)
   items                 ProductSaleItem[]
 
   @@index([sellerId, createdAt])
+  @@index([attendanceId])
 }
 
 model ProductSaleItem {
