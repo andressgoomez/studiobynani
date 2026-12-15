@@ -308,6 +308,64 @@ describe('atenciones', () => {
     ]));
   });
 
+  it('al mirar el día de una empleada devuelve todas sus clientas, no las de quien consulta', async () => {
+    const lula = await authenticated('lula');
+    const nani = await authenticated('nani');
+    const prisma = new PrismaClient();
+    const createdIds: string[] = [];
+    try {
+      const created = await lula.app.inject({
+        method: 'POST', url: '/api/v1/attendances', headers: { cookie: lula.cookie },
+        payload: { clientName: 'Clienta del día de Lula', serviceId: 'perfilado-cejas', paymentMethod: 'transfer' }
+      });
+      expect(created.statusCode).toBe(201);
+      const attendanceId = created.json().attendance.id as string;
+      createdIds.push(attendanceId);
+      const base = await prisma.attendance.findUniqueOrThrow({ where: { id: attendanceId } });
+      const extraIds = Array.from({ length: 20 }, (_, index) => `lula-dia-2020-${index}-${attendanceId.slice(0, 8)}`);
+      await prisma.attendance.createMany({
+        data: extraIds.map((id, index) => ({
+          id,
+          employeeId: 'lula',
+          clientName: `Clienta ${index + 2} del día de Lula`,
+          serviceId: base.serviceId,
+          serviceIdsJson: base.serviceIdsJson,
+          paymentMethod: base.paymentMethod,
+          status: base.status,
+          baseAmountCents: base.baseAmountCents,
+          discountCents: base.discountCents,
+          finalAmountCents: base.finalAmountCents,
+          commissionCents: base.commissionCents,
+          amountToNaniCents: base.amountToNaniCents,
+          createdAt: new Date('2020-06-15T15:00:00.000Z')
+        }))
+      });
+      createdIds.push(...extraIds);
+      await prisma.attendance.update({ where: { id: attendanceId }, data: { createdAt: new Date('2020-06-15T15:00:00.000Z') } });
+
+      const day = await nani.app.inject({
+        method: 'GET', url: '/api/v1/attendances/recent?date=2020-06-15&employeeId=lula', headers: { cookie: nani.cookie }
+      });
+      expect(day.statusCode).toBe(200);
+      const returnedIds = new Set(day.json().attendances.map((attendance: { id: string }) => attendance.id));
+      expect(createdIds.every((id) => returnedIds.has(id))).toBe(true);
+      expect(day.json().attendances.every((attendance: { employeeId: string }) => attendance.employeeId === 'lula')).toBe(true);
+
+      const otherDay = await nani.app.inject({
+        method: 'GET', url: '/api/v1/attendances/recent?date=2020-06-16&employeeId=lula', headers: { cookie: nani.cookie }
+      });
+      expect(otherDay.json().attendances.some((attendance: { id: string }) => attendance.id === attendanceId)).toBe(false);
+
+      const forbidden = await lula.app.inject({
+        method: 'GET', url: '/api/v1/attendances/recent?date=2020-06-15&employeeId=nani', headers: { cookie: lula.cookie }
+      });
+      expect(forbidden.statusCode).toBe(403);
+    } finally {
+      if (createdIds.length) await prisma.attendance.deleteMany({ where: { id: { in: createdIds } } });
+      await prisma.$disconnect();
+    }
+  });
+
   it('permite editar una atención propia reciente y recalcula sus importes', async () => {
     const { app, cookie } = await authenticated('lula');
     const created = await app.inject({

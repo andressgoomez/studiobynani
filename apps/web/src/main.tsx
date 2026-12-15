@@ -119,6 +119,11 @@ function todayInArgentina() {
   return businessDate(new Date().toISOString());
 }
 
+function dayListQuery(date: string, employeeId: string, selfId: string, isAdmin: boolean) {
+  const viewed = isAdmin ? employeeId || selfId : '';
+  return `date=${encodeURIComponent(date)}${viewed ? `&employeeId=${encodeURIComponent(viewed)}` : ''}`;
+}
+
 function monthStartInArgentina() {
   return `${todayInArgentina().slice(0, 7)}-01`;
 }
@@ -233,6 +238,8 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
   const [adminTab, setAdminTab] = useState<'attendance' | 'catalog' | 'assignments' | 'employees' | 'expenses' | 'reports' | 'activity' | 'products' | 'remittances'>('attendance');
   const [selectedDate, setSelectedDate] = useState(todayInArgentina);
   const [summaryEmployeeId, setSummaryEmployeeId] = useState<string>(user.id);
+  const listRequestRef = useRef({ date: selectedDate, employeeId: summaryEmployeeId });
+  listRequestRef.current = { date: selectedDate, employeeId: summaryEmployeeId };
   const [summaryDetailOpen, setSummaryDetailOpen] = useState(false);
   const [services, setServices] = useState<Service[]>([]);
   const [catalog, setCatalog] = useState<Service[]>([]);
@@ -390,36 +397,76 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
   }, []);
 
   useEffect(() => {
-    setRecentLoading(true);
     Promise.all([
       fetch(`${API}/attendances/services`, { credentials: 'include' }),
-      fetch(`${API}/attendances/recent`, { credentials: 'include' }),
       ...(isAdmin ? [fetch(`${API}/admin/services`, { credentials: 'include' })] : [])
-    ]).then(async ([serviceResponse, recentResponse, catalogResponse]) => {
-      if (serviceResponse.status === 401 || recentResponse.status === 401) {
+    ]).then(async ([serviceResponse, catalogResponse]) => {
+      if (serviceResponse.status === 401) {
         onLogout();
         return;
       }
-      if (!serviceResponse.ok || !recentResponse.ok) throw new Error('load');
-      const [serviceData, recentData] = await Promise.all([serviceResponse.json(), recentResponse.json()]);
-      setServices(serviceData.services ?? []);
-      setAttendances(recentData.attendances ?? []);
+      if (!serviceResponse.ok) throw new Error('load');
+      setServices((await serviceResponse.json()).services ?? []);
       if (isAdmin && catalogResponse?.ok) setCatalog((await catalogResponse.json()).services ?? []);
-    }).catch(() => setLoadError('No se pudieron cargar tus atenciones.'))
-      .finally(() => setRecentLoading(false));
+    }).catch(() => undefined);
   }, [isAdmin, onLogout]);
 
   useEffect(() => {
+    if (!isAdmin || !dailySummary) return;
+    if (dailySummary.employees.some((employee) => employee.employeeId === summaryEmployeeId)) return;
+    setSummaryEmployeeId(user.id);
+  }, [isAdmin, dailySummary, summaryEmployeeId, user.id]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const requestedDate = selectedDate;
+    const requestedEmployeeId = summaryEmployeeId;
+    setRecentLoading(true);
+    fetch(`${API}/attendances/recent?${dayListQuery(requestedDate, requestedEmployeeId, user.id, isAdmin)}`, { credentials: 'include', signal: controller.signal })
+      .then(async (response) => {
+        if (response.status === 401) {
+          onLogout();
+          return;
+        }
+        if (!response.ok) throw new Error('load');
+        const data = await response.json();
+        if (listRequestRef.current.date !== requestedDate || listRequestRef.current.employeeId !== requestedEmployeeId) return;
+        setAttendances(data.attendances ?? []);
+        setLoadError('');
+      })
+      .catch((reason: unknown) => {
+        if (reason instanceof DOMException && reason.name === 'AbortError') return;
+        setLoadError('No se pudieron cargar las atenciones.');
+      })
+      .finally(() => {
+        if (controller.signal.aborted) return;
+        if (listRequestRef.current.date !== requestedDate || listRequestRef.current.employeeId !== requestedEmployeeId) return;
+        setRecentLoading(false);
+      });
+    return () => controller.abort();
+  }, [isAdmin, onLogout, selectedDate, summaryEmployeeId, user.id]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const requestedDate = selectedDate;
+    const requestedEmployeeId = summaryEmployeeId;
     Promise.all([
-      fetch(`${API}/products`, { credentials: 'include' }),
-      fetch(`${API}/product-sales/recent?date=${encodeURIComponent(selectedDate)}`, { credentials: 'include' })
+      fetch(`${API}/products`, { credentials: 'include', signal: controller.signal }),
+      fetch(`${API}/product-sales/recent?${dayListQuery(requestedDate, requestedEmployeeId, user.id, isAdmin)}`, { credentials: 'include', signal: controller.signal })
     ]).then(async ([productsResponse, salesResponse]) => {
       if (productsResponse.status === 401 || salesResponse.status === 401) return onLogout();
       if (!productsResponse.ok || !salesResponse.ok) throw new Error('load');
-      setProducts((await productsResponse.json()).products ?? []);
-      setProductSales((await salesResponse.json()).sales ?? []);
-    }).catch(() => setProductError('No se pudieron cargar los productos.'));
-  }, [isAdmin, onLogout, selectedDate]);
+      const [productsData, salesData] = await Promise.all([productsResponse.json(), salesResponse.json()]);
+      if (listRequestRef.current.date !== requestedDate || listRequestRef.current.employeeId !== requestedEmployeeId) return;
+      setProducts(productsData.products ?? []);
+      setProductSales(salesData.sales ?? []);
+      setProductError('');
+    }).catch((reason: unknown) => {
+      if (reason instanceof DOMException && reason.name === 'AbortError') return;
+      setProductError('No se pudieron cargar los productos.');
+    });
+    return () => controller.abort();
+  }, [isAdmin, onLogout, selectedDate, summaryEmployeeId, user.id]);
 
   useEffect(() => {
     setSummaryLoading(true); setSummaryError('');
@@ -598,15 +645,21 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
   }
 
   async function refreshSalesAndStock() {
-    const [salesResponse, productsResponse, summaryResponse] = await Promise.all([
-      fetch(`${API}/product-sales/recent?date=${encodeURIComponent(selectedDate)}`, { credentials: 'include' }),
+    const requestedDate = selectedDate;
+    const requestedEmployeeId = summaryEmployeeId;
+    const listQuery = dayListQuery(requestedDate, requestedEmployeeId, user.id, isAdmin);
+    const [salesResponse, productsResponse, summaryResponse, recentResponse] = await Promise.all([
+      fetch(`${API}/product-sales/recent?${listQuery}`, { credentials: 'include' }),
       fetch(`${API}/products`, { credentials: 'include' }),
-      fetch(`${API}/admin/daily-summary?date=${encodeURIComponent(selectedDate)}`, { credentials: 'include' })
+      fetch(`${API}/admin/daily-summary?date=${encodeURIComponent(requestedDate)}`, { credentials: 'include' }),
+      fetch(`${API}/attendances/recent?${listQuery}`, { credentials: 'include' })
     ]);
+    if (listRequestRef.current.date !== requestedDate || listRequestRef.current.employeeId !== requestedEmployeeId) return;
     if (salesResponse.ok) setProductSales((await salesResponse.json()).sales ?? []);
     if (productsResponse.ok) setProducts((await productsResponse.json()).products ?? []);
     if (summaryResponse.ok) setDailySummary(await summaryResponse.json());
-    if (!salesResponse.ok || !productsResponse.ok || !summaryResponse.ok) throw new Error('LIST_STALE');
+    if (recentResponse.ok) setAttendances((await recentResponse.json()).attendances ?? []);
+    if (!salesResponse.ok || !productsResponse.ok || !summaryResponse.ok || !recentResponse.ok) throw new Error('LIST_STALE');
   }
 
   async function refreshSavedLists() {
@@ -1189,15 +1242,15 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
     return `Podés editar por ${hours} h ${minutes} min más`;
   }
 
-  const visibleAttendances = attendances
-    .filter((attendance) => !selectedDate || businessDate(attendance.createdAt) === selectedDate)
-    .sort((first, second) => new Date(second.createdAt).getTime() - new Date(first.createdAt).getTime());
   const summaryPeople = [...(dailySummary?.employees ?? [])].sort((first, second) => {
     if (first.employeeId === user.id) return -1;
     if (second.employeeId === user.id) return 1;
     return first.employeeName.localeCompare(second.employeeName, 'es');
   });
   const viewedEmployeeId = isAdmin && summaryPeople.some((person) => person.employeeId === summaryEmployeeId) ? summaryEmployeeId : user.id;
+  const visibleAttendances = attendances
+    .filter((attendance) => (!selectedDate || businessDate(attendance.createdAt) === selectedDate) && attendance.employeeId === viewedEmployeeId)
+    .sort((first, second) => new Date(second.createdAt).getTime() - new Date(first.createdAt).getTime());
   const viewedPerson = summaryPeople.find((person) => person.employeeId === viewedEmployeeId);
   const viewingSelf = viewedEmployeeId === user.id;
   const ownDay = dailySummary?.employees.find((employee) => employee.employeeId === viewedEmployeeId);
@@ -1228,7 +1281,7 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
   const canSaveAttendance = hasServices
     ? Boolean(quote) && !quoteLoading && (!sellingProducts || attendanceProductItems.length > 0)
     : sellingProducts && attendanceProductItems.length > 0 && clientName.trim().length > 0;
-  const ownProductSales = productSales.filter((sale) => sale.sellerId === user.id);
+  const ownProductSales = productSales.filter((sale) => sale.sellerId === viewedEmployeeId && (!selectedDate || businessDate(sale.createdAt) === selectedDate));
   function viewEmployeeDay(employeeId: string, scroll = false) {
     setSummaryEmployeeId(employeeId);
     setSummaryDetailOpen(employeeId !== user.id);
@@ -1272,7 +1325,7 @@ function Home({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
         </section>}
         {error && <p className="error" role="alert">{error}</p>}<div className="home-actions"><button disabled={saving || !canSaveAttendance} type="submit">{saving ? 'Guardando…' : editingId ? 'Guardar cambios' : hasServices ? 'Guardar atención' : 'Guardar venta'}</button>{editingId && <button className="secondary" type="button" onClick={() => { setEditingId(null); setClientName(''); setSelectedServiceIds([]); setStatus('performed'); setSenaAmount(''); setError(''); }}>Cancelar edición</button>}</div>
       </form></section>
-      <MisAtenciones loading={recentLoading} loadError={loadError} productError={productError} attendances={attendances} visibleAttendances={visibleAttendances} sales={ownProductSales} now={now} dailyClosure={dailyClosure} userId={user.id} remainingLabel={remainingWindow} onEditAttendance={editAttendance} onEditSale={editProductSale} onCancelSale={setSaleToCancel} onAddProducts={startAddingProducts} /></>}
+      <MisAtenciones loading={recentLoading} loadError={loadError} productError={productError} visibleAttendances={visibleAttendances} sales={ownProductSales} now={now} dailyClosure={dailyClosure} userId={user.id} listTitle={viewingSelf ? 'Mis atenciones' : `Atenciones de ${viewedPerson?.employeeName ?? 'la empleada'}`} remainingLabel={remainingWindow} onEditAttendance={editAttendance} onEditSale={editProductSale} onCancelSale={setSaleToCancel} onAddProducts={startAddingProducts} /></>}
       {isAdmin && adminTab === 'catalog' && <section className="catalog" aria-labelledby="catalog-title">
         <h2 id="catalog-title">Catálogo de servicios</h2>
         <p className="muted">Los cambios aplican a nuevas atenciones. Las atenciones guardadas conservan sus importes.</p>
@@ -1429,16 +1482,16 @@ function SummaryClientRows({ attendances, sales, viewingSelf }: {
   </>;
 }
 
-function MisAtenciones({ loading, loadError, productError, attendances, visibleAttendances, sales, now, dailyClosure, userId, remainingLabel, onEditAttendance, onEditSale, onCancelSale, onAddProducts }: {
+function MisAtenciones({ loading, loadError, productError, visibleAttendances, sales, now, dailyClosure, userId, listTitle, remainingLabel, onEditAttendance, onEditSale, onCancelSale, onAddProducts }: {
   loading: boolean;
   loadError: string;
   productError: string;
-  attendances: Attendance[];
   visibleAttendances: Attendance[];
   sales: ProductSale[];
   now: number;
   dailyClosure: DailyClosure | null;
   userId: string;
+  listTitle: string;
   remainingLabel: (createdAt: string) => string;
   onEditAttendance: (attendance: Attendance) => void;
   onEditSale: (sale: ProductSale) => void;
@@ -1451,32 +1504,33 @@ function MisAtenciones({ loading, loadError, productError, attendances, visibleA
     ...looseSales.map((sale) => ({ kind: 'sale' as const, at: sale.createdAt, sale }))
   ].sort((first, second) => new Date(second.at).getTime() - new Date(first.at).getTime());
   return <section className="recent" aria-labelledby="recent-title">
-    <div className="section-heading"><h2 id="recent-title">Mis atenciones</h2></div>
+    <div className="section-heading"><h2 id="recent-title">{listTitle}</h2></div>
     {productError && <p className="error" role="alert">{productError}</p>}
-    {loading ? <p className="muted" role="status">Cargando tus atenciones…</p> : <>
+    {loading ? <p className="muted" role="status">Cargando atenciones…</p> : <>
     {loadError && <p className="error" role="alert">{loadError}</p>}
-    {(loadError && sales.length === 0) ? null : attendances.length === 0 && sales.length === 0 ? <p className="muted" role="status">Todavía no registraste atenciones.</p> : rows.length === 0 ? <p className="muted" role="status">No hay atenciones para esta fecha.</p> : rows.map((row) => {
+    {(loadError && sales.length === 0) ? null : rows.length === 0 ? <p className="muted" role="status">No hay atenciones para esta fecha.</p> : rows.map((row) => {
       if (row.kind === 'sale') {
         const sale = row.sale;
-        const editable = sale.status !== 'cancelled' && recordIsEditable(sale.createdAt, now, dailyClosure);
+        const editable = sale.sellerId === userId && sale.status !== 'cancelled' && recordIsEditable(sale.createdAt, now, dailyClosure);
         return <article className={`attendance-card product-sale-standalone ${sale.status === 'cancelled' ? 'product-sale-cancelled' : ''}`} key={sale.id}>
           <div className="attendance-summary"><strong>{sale.clientName}</strong><span>{sale.status === 'cancelled' ? 'Venta cancelada' : sale.items.map((item) => `${item.productName} ×${item.quantity}`).join(' · ')}</span><span className="status-label">Venta de productos</span></div>
-          <div className="attendance-financial">{sale.status === 'cancelled' ? <span className="attendance-amount">Cancelada</span> : <><span className="attendance-amount">Total: {formatAmount(sale.totalCents)} · {paymentLabel(sale.paymentMethod)}</span>{userId !== 'nani' && sale.amountToNaniCents > 0 && <span className="attendance-nani">Entregar a NANI: {formatAmount(sale.amountToNaniCents)}</span>}{sale.commonBoxCents > 0 && <span>Destino: caja común</span>}</>}</div>
+          <div className="attendance-financial">{sale.status === 'cancelled' ? <span className="attendance-amount">Cancelada</span> : <><span className="attendance-amount">Total: {formatAmount(sale.totalCents)} · {paymentLabel(sale.paymentMethod)}</span>{(userId !== 'nani' || sale.sellerId !== userId) && sale.amountToNaniCents > 0 && <span className="attendance-nani">Entregar a NANI: {formatAmount(sale.amountToNaniCents)}</span>}{sale.commonBoxCents > 0 && <span>Destino: caja común</span>}</>}</div>
           <div className="attendance-meta"><time className="attendance-time" dateTime={sale.createdAt}>{formatDisplayDateTime(sale.createdAt)}</time>{editable && <><button className="attendance-edit" type="button" onClick={() => onEditSale(sale)}>Editar</button><button className="danger-button attendance-edit" type="button" onClick={() => onCancelSale(sale)}>Cancelar venta</button></>}</div>
         </article>;
       }
       const attendance = row.attendance;
-      const editable = recordIsEditable(attendance.createdAt, now, dailyClosure);
+      const ownsAttendance = attendance.employeeId === userId;
+      const editable = ownsAttendance && recordIsEditable(attendance.createdAt, now, dailyClosure);
       const linked = salesForAttendance(attendance.id, sales);
       const hasCompletedSale = linked.some((sale) => sale.status !== 'cancelled');
       const statusLabel = attendance.status === 'performed' ? 'Realizada' : attendance.status === 'cancelled' ? 'Cancelada' : 'Ausente';
       const dayClosed = Boolean(dailyClosure && !dailyClosure.reopenedAt && businessDate(attendance.createdAt) === dailyClosure.businessDate);
       return <article className={`attendance-card status-${attendance.status}`} key={attendance.id}>
         <div className="attendance-summary"><strong>{attendance.clientName}</strong><span>{attendance.serviceName}</span><span className="status-label">Estado: <strong>{statusLabel}</strong></span></div>
-        <div className="attendance-financial">{attendance.status === 'performed' ? <><span>Base: {formatAmount(attendance.baseAmountCents)}</span><span className="attendance-amount">Total: {formatAmount(attendance.finalAmountCents)} · {paymentLabel(attendance.paymentMethod)}</span>{userId !== 'nani' && attendance.amountToNaniCents > 0 && <span className="attendance-nani">Entregar a NANI: {formatAmount(attendance.amountToNaniCents)}</span>}</> : <span className="attendance-amount">No es ingreso · importes $0</span>}</div>
-        <div className="attendance-meta"><time className="attendance-time" dateTime={attendance.createdAt}>{formatDisplayDateTime(attendance.createdAt)}</time>{!dayClosed && <span>{remainingLabel(attendance.createdAt)}</span>}{editable && <button className="attendance-edit" type="button" onClick={() => onEditAttendance(attendance)}>Editar atención</button>}{editable && attendance.status === 'performed' && !hasCompletedSale && <button className="attendance-edit" type="button" onClick={() => onAddProducts(attendance)}>Agregar productos</button>}</div>
+        <div className="attendance-financial">{attendance.status === 'performed' ? <><span>Base: {formatAmount(attendance.baseAmountCents)}</span><span className="attendance-amount">Total: {formatAmount(attendance.finalAmountCents)} · {paymentLabel(attendance.paymentMethod)}</span>{(userId !== 'nani' || attendance.employeeId !== userId) && attendance.amountToNaniCents > 0 && <span className="attendance-nani">Entregar a NANI: {formatAmount(attendance.amountToNaniCents)}</span>}</> : <span className="attendance-amount">No es ingreso · importes $0</span>}</div>
+        <div className="attendance-meta"><time className="attendance-time" dateTime={attendance.createdAt}>{formatDisplayDateTime(attendance.createdAt)}</time>{ownsAttendance && !dayClosed && <span>{remainingLabel(attendance.createdAt)}</span>}{editable && <button className="attendance-edit" type="button" onClick={() => onEditAttendance(attendance)}>Editar atención</button>}{editable && attendance.status === 'performed' && !hasCompletedSale && <button className="attendance-edit" type="button" onClick={() => onAddProducts(attendance)}>Agregar productos</button>}</div>
         {linked.length > 0 && <div className="attendance-products">{linked.map((sale) => {
-          const saleEditable = sale.status !== 'cancelled' && recordIsEditable(sale.createdAt, now, dailyClosure);
+          const saleEditable = sale.sellerId === userId && sale.status !== 'cancelled' && recordIsEditable(sale.createdAt, now, dailyClosure);
           return <div className="attendance-product-line" key={sale.id}><span>{sale.status === 'cancelled' ? 'Venta cancelada' : sale.items.map((item) => `${item.productName} ×${item.quantity}`).join(' · ')}</span>{sale.status !== 'cancelled' && <strong>{formatAmount(sale.totalCents)} · {paymentLabel(sale.paymentMethod)}</strong>}{saleEditable && <span className="attendance-product-actions"><button type="button" onClick={() => onEditSale(sale)}>Editar</button><button type="button" className="danger-button" onClick={() => onCancelSale(sale)}>Cancelar venta</button></span>}</div>;
         })}</div>}
       </article>;

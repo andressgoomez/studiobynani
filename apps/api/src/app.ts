@@ -60,6 +60,10 @@ function businessDate(date: Date) {
   }).format(date);
 }
 
+function businessDayRange(date: string) {
+  return { gte: new Date(`${date}T00:00:00-03:00`), lt: new Date(`${date}T23:59:59.999-03:00`) };
+}
+
 function requestedServiceIds(body: { serviceId?: unknown; serviceIds?: unknown }) {
   const ids = Array.isArray(body.serviceIds) ? body.serviceIds.filter((id): id is string => typeof id === 'string' && id.length > 0) : [];
   if (ids.length) return [...new Set(ids)];
@@ -687,17 +691,27 @@ export function buildApp(): FastifyInstance {
     }
   });
 
-  app.get('/api/v1/attendances/recent', async (request, reply) => {
+  app.get<{ Querystring: { date?: string; employeeId?: string } }>('/api/v1/attendances/recent', async (request, reply) => {
     const session = await requireSession(request, reply);
     if (!session) return;
     if (!can(session, 'attendance:read:own')) {
       return reply.code(403).send({ error: { code: 'FORBIDDEN', message: 'No tenés permisos para esta función.' } });
     }
+    const date = request.query.date ?? '';
+    const dated = /^\d{4}-\d{2}-\d{2}$/.test(date);
+    const requestedEmployee = request.query.employeeId ?? '';
+    let employeeId = session.id;
+    if (requestedEmployee && requestedEmployee !== session.id) {
+      if (session.role !== 'ADMIN') return reply.code(403).send({ error: { code: 'FORBIDDEN', message: 'No tenés permisos para esta función.' } });
+      const employee = await prisma.user.findUnique({ where: { id: requestedEmployee }, select: { id: true } });
+      if (!employee) return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Empleada no encontrada.' } });
+      employeeId = employee.id;
+    }
     const persisted = await prisma.attendance.findMany({
-      where: { employeeId: session.id },
+      where: { employeeId, ...(dated ? { createdAt: businessDayRange(date) } : {}) },
       include: { service: true },
       orderBy: { createdAt: 'desc' },
-      take: 20
+      ...(dated ? {} : { take: 20 })
     });
     return {
       attendances: persisted.map((attendance) => ({
@@ -838,17 +852,29 @@ export function buildApp(): FastifyInstance {
     return { product: { id: updated.id, stock: updated.stock, currentCostCents: updated.currentCostCents, salePriceCents: updated.salePriceCents } };
   });
 
-  app.get<{ Querystring: { date?: string } }>('/api/v1/product-sales/recent', async (request, reply) => {
+  app.get<{ Querystring: { date?: string; employeeId?: string } }>('/api/v1/product-sales/recent', async (request, reply) => {
     const session = await requireSession(request, reply);
     if (!session) return;
-    const date = request.query.date;
+    const date = request.query.date ?? '';
+    const dated = /^\d{4}-\d{2}-\d{2}$/.test(date);
+    const requestedEmployee = request.query.employeeId ?? '';
+    let sellerId = session.role === 'ADMIN' ? '' : session.id;
+    if (requestedEmployee) {
+      if (requestedEmployee !== session.id && session.role !== 'ADMIN') return reply.code(403).send({ error: { code: 'FORBIDDEN', message: 'No tenés permisos para esta función.' } });
+      if (requestedEmployee !== session.id) {
+        const employee = await prisma.user.findUnique({ where: { id: requestedEmployee }, select: { id: true } });
+        if (!employee) return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Empleada no encontrada.' } });
+      }
+      sellerId = requestedEmployee;
+    }
     const sales = await prisma.productSale.findMany({
       where: {
-        ...(session.role === 'ADMIN' ? {} : { sellerId: session.id }),
-        ...(date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? { createdAt: { gte: new Date(`${date}T00:00:00-03:00`), lt: new Date(`${date}T23:59:59.999-03:00`) } } : {})
+        ...(sellerId ? { sellerId } : {}),
+        ...(dated ? { createdAt: businessDayRange(date) } : {})
       },
       include: { seller: { select: { displayName: true } }, items: { include: { product: { select: { name: true } } } } },
-      orderBy: { createdAt: 'desc' }, take: 50
+      orderBy: { createdAt: 'desc' },
+      ...(dated && sellerId ? {} : { take: 50 })
     });
     return { sales: sales.map((sale) => ({ ...sale, sellerName: sale.seller.displayName, createdAt: sale.createdAt.toISOString(), updatedAt: sale.updatedAt.toISOString(), items: sale.items.map((item) => ({ productId: item.productId, productName: item.product.name, quantity: item.quantity, lineTotalCents: item.lineTotalCents })) })) };
   });
